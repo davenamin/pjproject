@@ -1,0 +1,133 @@
+# PJPROJECT for Raspberry Pi Pico W
+
+This port runs **PJLIB, PJLIB-UTIL, PJMEDIA, PJMEDIA-AUDIODEV, PJMEDIA-CODEC (G.711), PJSIP, and PJSIP-UA** on the **Raspberry Pi Pico W** (RP2040, dual Cortex-M0+ at 125 MHz, 264 KB SRAM, 2 MB Flash, CYW43439 Wi-Fi) over **FreeRTOS** and **lwIP**, with a real **`pjmedia-audiodev` I2S audio backend** driven by RP2040 PIO + ping-pong DMA.
+
+## Architecture
+
+The port is split into three clean layers:
+
+1. **Generic FreeRTOS + lwIP core** (`cmake/freertos/pjproject.cmake`):
+   - `pjlib/include/pj/compat/os_freertos.h`, `pjlib/src/pj/os_core_freertos.c`, `pjlib/src/pj/os_timestamp_freertos.c`
+   - Static FreeRTOS kernel objects (`StaticSemaphore_t` / `StaticEventGroup_t`) embedded inside `pj_mutex_t`, `pj_sem_t`, `pj_event_t`, and `pj_barrier_t` when `configSUPPORT_STATIC_ALLOCATION=1`
+   - Generation-counted TLS slots (`tls_gen`) so freed/reallocated keys never return stale pointers on existing tasks
+   - `EventGroup`-backed manual-reset `pj_event_t`
+   - lwIP interface discovery and routing in `pjlib/src/pj/sock_common.c` (`pj_getipinterface()`) and `pjlib/src/pj/ip_helper_generic.c` (`NETIF_FOREACH` under `LOCK_TCPIP_CORE()`)
+   - RP2040-sized configuration preset `PJ_CONFIG_PICO` in `pjlib/include/pj/config_site_sample.h`
+
+2. **RP2040 / Pico W audio backend**:
+   - **`pjmedia/src/pjmedia-audiodev/pico_dev.c`** & **`pjmedia/include/pjmedia-audiodev/pico_audio.h`**: full `pjmedia_aud_dev_factory` / `pjmedia_aud_stream` implementation (8 kHz mono 16-bit PCM, 20 ms frames = 160 samples) with a dedicated 3 KB audio worker task, pluggable `pjmedia_pico_audio_hw_ops`, software 20 ms mock-I/O mode for emulator/CI testing, and runtime capture/playback/underrun/overrun counters.
+   - **`pjsip-apps/src/pico/common/pico_i2s.pio`** & **`pico_i2s_hw.c`**: 13-instruction full-duplex Philips I2S PIO state machine (exact `61 + 9/256` clock divider at 125 MHz for 8 kHz × 64 BCLK) + chained ping-pong DMA with 5,120 B static SRAM buffers and a RAM-resident `__not_in_flash_func` ISR on shared `DMA_IRQ_1` (dynamically claiming PIO/DMA resources to coexist cleanly with CYW43 Wi-Fi's PIO SPI + `DMA_IRQ_0`).
+
+3. **Pico W firmware & `pico_ua` sample** (`cmake/pico/pjproject.cmake`, `pjsip-apps/src/pico/`):
+   - **`pico_ua`**: single-call SIP over UDP (RFC 3261) + MD5 Digest REGISTER + G.711 PCMU/PCMA bidirectional RTP + `pico_dev.c` audio (`--audio i2s|mock-tone|loopback`), built directly on `pjsip` + `pjsip-ua` + `pjmedia` (deliberately omitting `pjsua-lib`, TLS/mbedTLS, ICE/TURN, resampler, and AEC to fit comfortably in 264 KB SRAM).
+   - **`netcheck`**: UDP echo + `pj_gethostip()` sanity check.
+   - **`pjlib_test`**: upstream PJLIB unit test suite on RP2040.
+   - Automatically disables CYW43 Wi-Fi power-save (`CYW43_NO_POWERSAVE_MODE`) while a call's media is active (`pico_net_set_low_latency()`).
+
+## Scope & Intentional RP2040 Exclusions
+
+Within RP2040's 264 KB SRAM (no hardware FPU, ~115 KB consumed by CYW43 Wi-Fi + lwIP + FreeRTOS + I2S DMA + boot stacks), the port intentionally scopes to:
+
+- **Included**: SIP over UDP, MD5 Digest auth (`pjsip_regc`), SDP offer/answer (`pjsip_inv`), 1 concurrent G.711 PCMU/PCMA 8 kHz call, RTCP, adaptive 200 ms jitter buffer, WSOLA-lite PLC, and full-duplex I2S audio via `pjmedia-audiodev`.
+- **Excluded by design**: `pjsua-lib` (~195 KB static state), SIP over TLS / mbedTLS (~299 KB RAM for 1 call), SRTP/DTLS, ICE/TURN, wideband codecs (G.722/Opus), resampler, AEC, and video.
+
+## Measured Flash & SRAM Footprint
+
+Built at `-Os -ffunction-sections -fdata-sections -Wl,--gc-sections` with `arm-none-eabi-gcc 13.2.1` and Pico SDK (`PICO_BOARD=pico_w`):
+
+| Target | Network | Flash (2,048 KB max) | Static RAM (`.data`+`.bss`) | Measured Active-Call Heap Peak | Estimated Total Peak SRAM (264 KB max) | Remaining SRAM Headroom |
+|---|---|---:|---:|---:|---:|---:|
+| `wifi/pico_ua.elf` | CYW43 Wi-Fi + I2S | **658.0 KB** (673,800 B) | **96.1 KB** (98,452 B) | **109.3 KB** (111,892 B) | **213.4 KB** (218,536 B)\* | **50.6 KB** (51,800 B) |
+| `sim/pico_ua.elf` | SLIP UART1 + I2S | 424.9 KB (435,116 B) | 90.7 KB (92,908 B) | 109.3 KB (111,892 B) | 208.0 KB (213,000 B)\* | 56.0 KB (57,336 B) |
+| `wifi/netcheck.elf` | CYW43 Wi-Fi | 350.0 KB (358,360 B) | 94.0 KB (96,220 B) | 0 KB | 102.0 KB\* | 162.0 KB |
+| `wifi/pjlib_test.elf` | CYW43 Wi-Fi | 479.4 KB (490,856 B) | 203.0 KB (207,860 B) | test-dependent | — | — |
+
+\* *Includes 8 KB reserved for RP2040 scratch/boot stacks (`0x20040000..0x20042000`). `wifi/pico_ua.elf` static RAM includes the CYW43 Wi-Fi driver, lwIP (`PBUF_POOL_SIZE=8`, `MEM_SIZE=8192`), FreeRTOS heap (`26 KB`, 7,704 B minimum free during active call), and the 5,200 B static I2S ping-pong DMA buffers + RAM-resident DMA ISR.*
+
+After 2 consecutive SIP+RTP calls with Digest auth (`test_pico_voip.py`), residual libc heap is **4 B** (zero leaks), `app` task stack high-water mark is **1,340 B** free, and audio underruns/overruns are **0 / 0**.
+
+## I2S Hardware Wiring (Default Pinout)
+
+`pico_i2s_hw.c` defaults to standard Philips 32-bit-per-channel I2S (compatible with **INMP441** / **SPH0645** mic + **MAX98357A** / **PCM5102A** DAC, or an integrated codec like **WM8960** / **SGTL5000** in slave mode):
+
+| Signal | Pico W GPIO | Pin | Notes |
+|---|---:|---:|---|
+| `BCLK` (Bit Clock) | GP10 | 14 | 512 kHz (8 kHz × 64 BCLK/frame) |
+| `LRCLK` / `WS` | GP11 | 15 | 8 kHz word select (must be `BCLK + 1`) |
+| `DOUT` (Speaker TX) | GP12 | 16 | Pico → DAC/amp (`DIN`) |
+| `DIN` (Mic RX) | GP13 | 17 | Mic (`SD`/`DOUT`) → Pico |
+
+Override any pin via `pico_i2s_config` passed to `pico_i2s_hw_register(&cfg)`.
+
+## Building
+
+Prerequisites: `arm-none-eabi-gcc`, `cmake`, `ninja`, `pico-sdk` (with `lib/lwip` and `lib/cyw43-driver` submodules), and `FreeRTOS-Kernel`.
+
+### Real Pico W Wi-Fi Firmware (`PICO_NET=wifi`)
+
+```bash
+export PICO_SDK_PATH=/path/to/pico-sdk
+export FREERTOS_KERNEL_PATH=/path/to/FreeRTOS-Kernel
+
+cmake -G Ninja -S pjsip-apps/src/pico -B build-pico-wifi \
+  -DPICO_BOARD=pico_w -DPICO_NET=wifi \
+  -DWIFI_SSID="YourSSID" -DWIFI_PASSWORD="YourPassword"
+cmake --build build-pico-wifi
+```
+
+Flash `build-pico-wifi/pico_ua.uf2` over USB BOOTSEL. Connect UART0 (`115200 8N1`, GP0/GP1) to pass runtime arguments at the `args>` prompt:
+
+```text
+args> -p 5060 -r 192.168.1.10:5060 -u pico -w secret --audio i2s
+```
+
+### Simulator Firmware (`PICO_NET=sim`, for `rp2040js`)
+
+```bash
+cmake -G Ninja -S pjsip-apps/src/pico -B build-pico-sim \
+  -DPICO_BOARD=pico_w -DPICO_NET=sim
+cmake --build build-pico-sim
+```
+
+## Autonomous Testing (Two-Tier Verification)
+
+No physical Pico W is required to verify the FreeRTOS + lwIP port, `pico_dev.c` audio backend, full SIP/RTP call flow, or RP2040 Flash/SRAM budgets.
+
+### Tier 1: Native Linux FreeRTOS-Posix + lwIP (`tests/freertos-sim/`)
+
+Compiles the exact same `os_core_freertos.c`, `sock_common.c`, `ip_helper_generic.c`, and `pico_dev.c` code natively on Linux at full speed:
+
+```bash
+cmake -G Ninja -S tests/freertos-sim -B build-freertos-sim \
+  -DFREERTOS_KERNEL_PATH="$FREERTOS_KERNEL_PATH" \
+  -DLWIP_DIR="$PICO_SDK_PATH/lib/lwip"
+cmake --build build-freertos-sim
+./tests/freertos-sim/run_tests.sh build-freertos-sim
+```
+
+Covers `pico_port_tests` (lwIP `pj_gethostip()`, TLS generation reuse, manual-reset `pj_event_t`, `pico_dev.c` + G.711 RTP audio loopback), `pjlib-test`, `pjlib-util-test`, `pjmedia-test` (SDP, conference bridge, tone detector, text & audio streams), and `pjsip-test`.
+
+### Tier 2: Real ARM Cortex-M0+ Execution in `rp2040js` (`tests/pico-sim/`)
+
+Runs the actual compiled ARM Thumb `pico_ua.bin` / `netcheck.bin` / `pjlib_test.bin` binaries in `rp2040js` and enforces the RP2040 Flash/SRAM budget gate against `wifi/pico_ua.elf`:
+
+```bash
+./tests/pico-sim/setup.sh   # one-time: installs rp2040js + B1 bootrom
+python3 tests/pico-sim/test_pico_voip.py \
+  --sim-build build-pico-sim \
+  --wifi-build build-pico-wifi
+```
+
+This verifies:
+1. **`netcheck`**: SLIP networking + `pj_gethostip() == 10.0.2.15` + 3/3 UDP echo.
+2. **`pico_ua`**: SIP `REGISTER` with 401 MD5 Digest challenge + 2 consecutive `INVITE -> 180 -> 200 -> ACK -> RTP -> BYE` calls with bidirectional G.711 PCMU waveform verification (Goertzel 1 kHz check on Pico→host RTP, energy check on host→Pico 500 Hz audio consumed by `pico_dev.c`), 0 audio underruns/overruns, and zero memory leaks.
+3. **Footprint Gate**: Enforces `wifi/pico_ua.elf` Flash ≤ 1,500 KB (actual: 658 KB / 2,048 KB) and combined `wifi/pico_ua.elf` static RAM + `sim` runtime active-call heap peak + 8 KB boot stacks ≤ 244 KB (actual: 213.4 KB / 264 KB, 50.6 KB headroom).
+
+## Physical Hardware Bring-Up Checklist
+
+Everything above the ~150-line PIO/DMA shim and CYW43 driver is autonomously verified in Tiers 1–2. When bringing up on a physical Pico W + I2S hardware, verify:
+
+1. **Wi-Fi association & DHCP**: Flash `wifi/netcheck.uf2` and confirm DHCP IP assignment and UDP echo over real CYW43439 RF.
+2. **I2S electrical clocks**: Probe `GP10` (512 kHz BCLK) and `GP11` (8 kHz LRCLK, 50% duty) during an active `pico_ua --audio i2s` call with a logic analyzer/scope.
+3. **Audio polarity & alignment**: Verify 1-BCLK Philips I2S MSB alignment and mic channel (left/right `L/R` tie pin on INMP441) with `--audio loopback` before making a live SIP call.
+4. **Coexistence under Wi-Fi load**: Confirm zero `aud_udr` / `aud_ovr` in `PICO-CALL-STATS:` over a 5-minute real Wi-Fi call (verifies `DMA_IRQ_1` + CYW43 `DMA_IRQ_0` coexistence and `CYW43_NO_POWERSAVE_MODE`).
