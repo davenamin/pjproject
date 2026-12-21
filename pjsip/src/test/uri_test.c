@@ -1037,6 +1037,8 @@ static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
     } else {
         pj_highprec_mul(avg_cmp, AVERAGE_URL_LEN);
         pj_highprec_div(avg_cmp, var.cmp_len);
+        if (PJ_HIGHPREC_VALUE_IS_ZERO(avg_cmp))
+            avg_cmp = 1;
         avg_cmp = 1000000 / avg_cmp;
     }
 

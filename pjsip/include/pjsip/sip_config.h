@@ -1260,9 +1260,13 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_HNAME_LEN             64
 
 /** Dialog's pool setting. */
-#define PJSIP_POOL_LEN_DIALOG           4000
+#ifndef PJSIP_POOL_LEN_DIALOG
+#   define PJSIP_POOL_LEN_DIALOG        4000
+#endif
 /** Dialog's pool setting. */
-#define PJSIP_POOL_INC_DIALOG           4000
+#ifndef PJSIP_POOL_INC_DIALOG
+#   define PJSIP_POOL_INC_DIALOG        4000
+#endif
 
 /** Maximum header types. */
 #define PJSIP_MAX_HEADER_TYPES          72

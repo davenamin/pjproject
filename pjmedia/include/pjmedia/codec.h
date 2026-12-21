@@ -637,7 +637,9 @@ struct pjmedia_codec_factory
 /**
  * Declare maximum codecs
  */
-#define PJMEDIA_CODEC_MGR_MAX_CODECS        32
+#ifndef PJMEDIA_CODEC_MGR_MAX_CODECS
+#   define PJMEDIA_CODEC_MGR_MAX_CODECS        32
+#endif
 
 
 /**
