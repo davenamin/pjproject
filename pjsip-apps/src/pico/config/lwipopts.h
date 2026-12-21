@@ -87,14 +87,14 @@
                                          / (TCP_MSS))
 #define LWIP_TCP_KEEPALIVE              1
 
-/* The tcpip thread runs above the application's tasks */
+/* The tcpip thread runs above the application's tasks (stack size in bytes) */
 #define TCPIP_THREAD_NAME               "tcpip"
 #ifndef TCPIP_THREAD_STACKSIZE
-#   define TCPIP_THREAD_STACKSIZE       1024
+#   define TCPIP_THREAD_STACKSIZE       2048
 #endif
 #define TCPIP_THREAD_PRIO               24
 #define TCPIP_MBOX_SIZE                 16
-#define DEFAULT_THREAD_STACKSIZE        1024
+#define DEFAULT_THREAD_STACKSIZE        2048
 #define DEFAULT_RAW_RECVMBOX_SIZE       8
 #define DEFAULT_UDP_RECVMBOX_SIZE       16
 #define DEFAULT_TCP_RECVMBOX_SIZE       8
@@ -104,7 +104,7 @@
 
 /* SLIP (emulator network): its RX thread also runs the input path */
 #ifndef SLIPIF_THREAD_STACKSIZE
-#   define SLIPIF_THREAD_STACKSIZE      1024
+#   define SLIPIF_THREAD_STACKSIZE      2048
 #endif
 #define SLIPIF_THREAD_PRIO              (TCPIP_THREAD_PRIO - 1)
 

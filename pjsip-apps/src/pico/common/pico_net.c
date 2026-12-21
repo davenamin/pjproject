@@ -25,11 +25,108 @@
 
 #if PICO_NET_WIFI
 
+#include <string.h>
 #include "pico/cyw43_arch.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 #ifndef WIFI_CONNECT_TIMEOUT_MS
-#   define WIFI_CONNECT_TIMEOUT_MS  30000
+#   define WIFI_CONNECT_TIMEOUT_MS  15000
 #endif
+
+static const char *wifi_status_name(int st)
+{
+    switch (st) {
+    case CYW43_LINK_DOWN:    return "DOWN";
+    case CYW43_LINK_JOIN:    return "JOIN";
+    case CYW43_LINK_NOIP:    return "NOIP (waiting DHCP)";
+    case CYW43_LINK_UP:      return "UP";
+    case CYW43_LINK_FAIL:    return "FAIL";
+    case CYW43_LINK_NONET:   return "NONET (SSID not found on 2.4 GHz)";
+    case CYW43_LINK_BADAUTH: return "BADAUTH";
+    default:                 return "UNKNOWN";
+    }
+}
+
+static int scan_cb(void *env, const cyw43_ev_scan_result_t *res)
+{
+    int *count = (int *)env;
+    if (res && res->ssid_len > 0 && *count < 12) {
+        printf("  scan: %-32.*s ch=%-2u rssi=%-4d auth=0x%02x\n",
+               (int)res->ssid_len, (const char *)res->ssid,
+               (unsigned)res->channel, (int)res->rssi,
+               (unsigned)res->auth_mode);
+        fflush(stdout);
+        (*count)++;
+    }
+    return 0;
+}
+
+static void wifi_scan_diagnostics(void)
+{
+    cyw43_wifi_scan_options_t opts;
+    int count = 0;
+    absolute_time_t end;
+
+    memset(&opts, 0, sizeof(opts));
+    printf("Scanning visible 2.4 GHz Wi-Fi networks...\n");
+    fflush(stdout);
+    if (cyw43_wifi_scan(&cyw43_state, &opts, &count, scan_cb) != 0)
+        return;
+    end = make_timeout_time_ms(4000);
+    while (cyw43_wifi_scan_active(&cyw43_state) && !time_reached(end))
+        vTaskDelay(pdMS_TO_TICKS(100));
+    if (count == 0) {
+        printf("  scan: no 2.4 GHz networks seen\n");
+        fflush(stdout);
+    }
+}
+
+static int connect_attempt(const char *ssid, const char *pass,
+                           uint32_t auth, const char *auth_name,
+                           uint32_t timeout_ms, int *last_status)
+{
+    absolute_time_t until;
+    int prev = 999;
+    int st = CYW43_LINK_DOWN;
+    int rc;
+
+    printf("Connecting to '%s' (%s)...\n", ssid, auth_name);
+    fflush(stdout);
+    rc = cyw43_arch_wifi_connect_async(ssid,
+                                       (auth == CYW43_AUTH_OPEN) ? NULL : pass,
+                                       auth);
+    if (rc != 0) {
+        printf("  connect_async failed (%d)\n", rc);
+        fflush(stdout);
+        *last_status = CYW43_LINK_FAIL;
+        return rc;
+    }
+
+    until = make_timeout_time_ms(timeout_ms);
+    while (!time_reached(until)) {
+        st = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+        if (st != prev) {
+            printf("  Wi-Fi status: %s (%d)\n", wifi_status_name(st), st);
+            fflush(stdout);
+            prev = st;
+        }
+        if (st == CYW43_LINK_UP) {
+            *last_status = st;
+            return 0;
+        }
+        if (st == CYW43_LINK_BADAUTH || st == CYW43_LINK_FAIL ||
+            st == CYW43_LINK_NONET)
+        {
+            *last_status = st;
+            return st;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+
+    *last_status = st;
+    return PICO_ERROR_TIMEOUT;
+}
 
 int pico_net_init(void)
 {
@@ -37,8 +134,7 @@ int pico_net_init(void)
     char pass[64];
     const char *use_ssid;
     const char *use_pass;
-    uint32_t auth;
-    int rc;
+    int rc, last_st = CYW43_LINK_DOWN;
 
     if (cyw43_arch_init()) {
         printf("cyw43_arch_init() failed\n");
@@ -61,21 +157,32 @@ int pico_net_init(void)
             use_pass = pass;
         }
 
-        auth = (use_pass && use_pass[0] != '\0')
-                   ? CYW43_AUTH_WPA2_MIXED_PSK
-                   : CYW43_AUTH_OPEN;
+        if (!use_pass || use_pass[0] == '\0') {
+            rc = connect_attempt(use_ssid, NULL, CYW43_AUTH_OPEN, "Open",
+                                 WIFI_CONNECT_TIMEOUT_MS, &last_st);
+        } else {
+            rc = connect_attempt(use_ssid, use_pass, CYW43_AUTH_WPA2_AES_PSK,
+                                 "WPA2-PSK", WIFI_CONNECT_TIMEOUT_MS, &last_st);
+            if (rc != 0 && last_st != CYW43_LINK_NOIP && last_st != CYW43_LINK_NONET) {
+                /* Retry with WPA3/WPA2 transition (PMF-capable + SAE) */
+                cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+                vTaskDelay(pdMS_TO_TICKS(200));
+                rc = connect_attempt(use_ssid, use_pass,
+                                     CYW43_AUTH_WPA3_WPA2_AES_PSK,
+                                     "WPA3/WPA2", WIFI_CONNECT_TIMEOUT_MS,
+                                     &last_st);
+            }
+        }
 
-        printf("Connecting to Wi-Fi network %s...\n", use_ssid);
-        fflush(stdout);
-        rc = cyw43_arch_wifi_connect_timeout_ms(
-                 use_ssid,
-                 (auth == CYW43_AUTH_OPEN) ? NULL : use_pass,
-                 auth, WIFI_CONNECT_TIMEOUT_MS);
         if (rc == 0)
             break;
 
-        printf("Wi-Fi connection failed (%d)\n", rc);
+        printf("Wi-Fi connection failed (rc=%d, last_status=%s)\n",
+               rc, wifi_status_name(last_st));
         fflush(stdout);
+        if (last_st == CYW43_LINK_NONET || last_st == CYW43_LINK_DOWN)
+            wifi_scan_diagnostics();
+
         if (WIFI_SSID[0] != '\0')
             return -1;
     }
