@@ -85,6 +85,13 @@ else()
   message(FATAL_ERROR "Unknown PICO_NET ${PICO_NET}")
 endif()
 
+if(PICO_NET STREQUAL "wifi")
+  set(_pico_usb_default ON)
+else()
+  set(_pico_usb_default OFF)
+endif()
+option(PICO_STDIO_USB "Enable USB CDC serial console alongside UART0" ${_pico_usb_default})
+
 function(pico_app_target target)
   # The application's include directories come first, for its
   # FreeRTOSConfig.h, lwipopts.h and pj/config_site.h
@@ -92,7 +99,11 @@ function(pico_app_target target)
     ${CMAKE_CURRENT_LIST_DIR}/config)
   target_link_libraries(${target} pico_app_common)
   pico_enable_stdio_uart(${target} 1)
-  pico_enable_stdio_usb(${target} 0)
+  if(PICO_STDIO_USB)
+    pico_enable_stdio_usb(${target} 1)
+  else()
+    pico_enable_stdio_usb(${target} 0)
+  endif()
   pico_add_extra_outputs(${target})
 endfunction()
 

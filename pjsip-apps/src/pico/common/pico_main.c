@@ -38,7 +38,11 @@ extern char __HeapLimit;
 #   define PICO_APP_TASK_PRIORITY       (tskIDLE_PRIORITY + 2)
 #endif
 #ifndef PICO_APP_ARGS_TIMEOUT_MS
-#   define PICO_APP_ARGS_TIMEOUT_MS     3000
+#   if PICO_NET_WIFI
+#       define PICO_APP_ARGS_TIMEOUT_MS 30000
+#   else
+#       define PICO_APP_ARGS_TIMEOUT_MS 3000
+#   endif
 #endif
 #define MAX_ARGS    16
 
@@ -67,23 +71,102 @@ void pico_app_print_stats(void)
     fflush(stdout);
 }
 
-/* Read a command line from the console, empty if none comes in time */
-static void read_cmdline(void)
+void pico_console_wait_ready(void)
+{
+#if LIB_PICO_STDIO_USB
+    /* Wait for a USB CDC host terminal to connect (or any UART keypress) so
+     * interactive prompts are not missed right after USB enumeration.
+     */
+    while (!stdio_usb_connected()) {
+        int c = getchar_timeout_us(50 * 1000);
+        if (c != PICO_ERROR_TIMEOUT)
+            break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(150));
+#endif
+}
+
+unsigned pico_console_readline(const char *prompt, char *buf, unsigned size,
+                               int echo_mode, unsigned first_timeout_ms,
+                               unsigned char_timeout_ms)
 {
     unsigned len = 0;
     int c;
 
-    printf("args> ");
-    fflush(stdout);
+    if (size == 0)
+        return 0;
 
-    c = getchar_timeout_us(PICO_APP_ARGS_TIMEOUT_MS * 1000);
-    while (c != PICO_ERROR_TIMEOUT && c != '\r' && c != '\n') {
-        if (len < sizeof(cmdline) - 1)
-            cmdline[len++] = (char)c;
-        c = getchar_timeout_us(1000 * 1000);
+    if (prompt) {
+        printf("%s", prompt);
+        fflush(stdout);
     }
-    cmdline[len] = '\0';
-    printf("%s\n", cmdline);
+
+    for (;;) {
+        if (first_timeout_ms == 0) {
+            c = getchar_timeout_us(200 * 1000);
+            if (c == PICO_ERROR_TIMEOUT)
+                continue;
+        } else {
+            c = getchar_timeout_us(first_timeout_ms * 1000);
+        }
+        break;
+    }
+
+    while (c != PICO_ERROR_TIMEOUT && c != '\r' && c != '\n') {
+        if (c == '\b' || c == 0x7f) {
+            if (len > 0) {
+                --len;
+                if (echo_mode) {
+                    printf("\b \b");
+                    fflush(stdout);
+                }
+            }
+        } else if (c >= 0x20 && c < 0x7f) {
+            if (len < size - 1) {
+                buf[len++] = (char)c;
+                if (echo_mode == 1) {
+                    putchar(c);
+                    fflush(stdout);
+                } else if (echo_mode == 2) {
+                    putchar('*');
+                    fflush(stdout);
+                }
+            }
+        }
+
+        if (char_timeout_ms == 0) {
+            do {
+                c = getchar_timeout_us(200 * 1000);
+            } while (c == PICO_ERROR_TIMEOUT);
+        } else {
+            c = getchar_timeout_us(char_timeout_ms * 1000);
+        }
+    }
+
+    /* Consume trailing '\n' of a CRLF pair if it arrives immediately */
+    if (c == '\r')
+        (void)getchar_timeout_us(2000);
+
+    buf[len] = '\0';
+    if (echo_mode) {
+        printf("\n");
+    } else {
+        printf("%s\n", buf);
+    }
+    fflush(stdout);
+    return len;
+}
+
+/* Read a command line from the console, empty if none comes in time */
+static void read_cmdline(void)
+{
+#if PICO_NET_WIFI
+    pico_console_readline("args> ", cmdline, sizeof(cmdline), 1,
+                          PICO_APP_ARGS_TIMEOUT_MS, 30000);
+#else
+    pico_console_readline("args> ", cmdline, sizeof(cmdline), 0,
+                          PICO_APP_ARGS_TIMEOUT_MS, 1000);
+#endif
 }
 
 static int split_cmdline(void)
@@ -113,6 +196,8 @@ static void app_task(void *arg)
 
     /* Seed C library rand() from RP2040 hardware entropy */
     srand(get_rand_32());
+
+    pico_console_wait_ready();
 
     if (pico_net_init() != 0) {
         printf("Network initialization failed\n");

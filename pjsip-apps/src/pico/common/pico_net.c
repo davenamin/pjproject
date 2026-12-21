@@ -33,6 +33,11 @@
 
 int pico_net_init(void)
 {
+    char ssid[64];
+    char pass[64];
+    const char *use_ssid;
+    const char *use_pass;
+    uint32_t auth;
     int rc;
 
     if (cyw43_arch_init()) {
@@ -41,17 +46,43 @@ int pico_net_init(void)
     }
     cyw43_arch_enable_sta_mode();
 
-    printf("Connecting to Wi-Fi network %s\n", WIFI_SSID);
-    rc = cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
-                                            CYW43_AUTH_WPA2_AES_PSK,
-                                            WIFI_CONNECT_TIMEOUT_MS);
-    if (rc) {
+    for (;;) {
+        if (WIFI_SSID[0] != '\0') {
+            use_ssid = WIFI_SSID;
+            use_pass = WIFI_PASSWORD;
+        } else {
+            do {
+                pico_console_readline("wifi ssid> ", ssid, sizeof(ssid),
+                                      1, 0, 0);
+            } while (ssid[0] == '\0');
+            pico_console_readline("wifi pass> ", pass, sizeof(pass),
+                                  2, 0, 0);
+            use_ssid = ssid;
+            use_pass = pass;
+        }
+
+        auth = (use_pass && use_pass[0] != '\0')
+                   ? CYW43_AUTH_WPA2_MIXED_PSK
+                   : CYW43_AUTH_OPEN;
+
+        printf("Connecting to Wi-Fi network %s...\n", use_ssid);
+        fflush(stdout);
+        rc = cyw43_arch_wifi_connect_timeout_ms(
+                 use_ssid,
+                 (auth == CYW43_AUTH_OPEN) ? NULL : use_pass,
+                 auth, WIFI_CONNECT_TIMEOUT_MS);
+        if (rc == 0)
+            break;
+
         printf("Wi-Fi connection failed (%d)\n", rc);
-        return -1;
+        fflush(stdout);
+        if (WIFI_SSID[0] != '\0')
+            return -1;
     }
 
     printf("Connected, address %s\n",
            ip4addr_ntoa(netif_ip4_addr(netif_default)));
+    fflush(stdout);
     return 0;
 }
 

@@ -37,14 +37,14 @@ Built at `-Os -ffunction-sections -fdata-sections -Wl,--gc-sections` with `arm-n
 
 | Target | Network | Flash (2,048 KB max) | Static RAM (`.data`+`.bss`) | Measured Active-Call Heap Peak | Estimated Total Peak SRAM (264 KB max) | Remaining SRAM Headroom |
 |---|---|---:|---:|---:|---:|---:|
-| `wifi/pico_ua.elf` | CYW43 Wi-Fi + I2S | **658.0 KB** (673,800 B) | **96.1 KB** (98,452 B) | **109.3 KB** (111,892 B) | **213.4 KB** (218,536 B)\* | **50.6 KB** (51,800 B) |
+| `wifi/pico_ua.elf` | CYW43 Wi-Fi + USB CDC + I2S | **668.6 KB** (684,656 B) | **99.8 KB** (102,180 B) | **109.3 KB** (111,892 B) | **217.1 KB** (222,264 B)\* | **46.9 KB** (48,072 B) |
 | `sim/pico_ua.elf` | SLIP UART1 + I2S | 424.9 KB (435,116 B) | 90.7 KB (92,908 B) | 109.3 KB (111,892 B) | 208.0 KB (213,000 B)\* | 56.0 KB (57,336 B) |
-| `wifi/netcheck.elf` | CYW43 Wi-Fi | 350.0 KB (358,360 B) | 94.0 KB (96,220 B) | 0 KB | 102.0 KB\* | 162.0 KB |
-| `wifi/pjlib_test.elf` | CYW43 Wi-Fi | 479.4 KB (490,856 B) | 203.0 KB (207,860 B) | test-dependent | — | — |
+| `wifi/netcheck.elf` | CYW43 Wi-Fi + USB CDC | 360.7 KB (369,360 B) | 97.7 KB (100,000 B) | 0 KB | 105.7 KB\* | 158.3 KB |
+| `wifi/pjlib_test.elf` | CYW43 Wi-Fi + USB CDC | 490.0 KB (501,760 B) | 206.7 KB (211,660 B) | test-dependent | — | — |
 
-\* *Includes 8 KB reserved for RP2040 scratch/boot stacks (`0x20040000..0x20042000`). `wifi/pico_ua.elf` static RAM includes the CYW43 Wi-Fi driver, lwIP (`PBUF_POOL_SIZE=8`, `MEM_SIZE=8192`), FreeRTOS heap (`26 KB`, 7,704 B minimum free during active call), and the 5,200 B static I2S ping-pong DMA buffers + RAM-resident DMA ISR.*
+\* *Includes 8 KB reserved for RP2040 scratch/boot stacks (`0x20040000..0x20042000`). `wifi/pico_ua.elf` static RAM includes the CYW43 Wi-Fi driver, TinyUSB CDC console, lwIP (`PBUF_POOL_SIZE=8`, `MEM_SIZE=8192`), FreeRTOS heap (`26 KB`, 7,704 B minimum free during active call), and the 5,200 B static I2S ping-pong DMA buffers + RAM-resident DMA ISR.*
 
-After 2 consecutive SIP+RTP calls with Digest auth (`test_pico_voip.py`), residual libc heap is **4 B** (zero leaks), `app` task stack high-water mark is **1,340 B** free, and audio underruns/overruns are **0 / 0**.
+After 2 consecutive SIP+RTP calls with Digest auth (`test_pico_voip.py`), residual libc heap is **4 B** (zero leaks), `app` task stack high-water mark is **1,332 B** free, and audio underruns/overruns are **0 / 0**.
 
 ## I2S Hardware Wiring (Default Pinout)
 
@@ -61,7 +61,7 @@ Override any pin via `pico_i2s_config` passed to `pico_i2s_hw_register(&cfg)`.
 
 ## Building
 
-Prerequisites: `arm-none-eabi-gcc`, `cmake`, `ninja`, `pico-sdk` (with `lib/lwip` and `lib/cyw43-driver` submodules), and `FreeRTOS-Kernel`.
+Prerequisites: `arm-none-eabi-gcc`, `cmake`, `ninja`, `pico-sdk` (with `lib/lwip`, `lib/cyw43-driver`, and `lib/tinyusb` submodules), and `FreeRTOS-Kernel`.
 
 ### Real Pico W Wi-Fi Firmware (`PICO_NET=wifi`)
 
@@ -70,14 +70,19 @@ export PICO_SDK_PATH=/path/to/pico-sdk
 export FREERTOS_KERNEL_PATH=/path/to/FreeRTOS-Kernel
 
 cmake -G Ninja -S pjsip-apps/src/pico -B build-pico-wifi \
-  -DPICO_BOARD=pico_w -DPICO_NET=wifi \
-  -DWIFI_SSID="YourSSID" -DWIFI_PASSWORD="YourPassword"
+  -DPICO_BOARD=pico_w -DPICO_NET=wifi
 cmake --build build-pico-wifi
 ```
 
-Flash `build-pico-wifi/pico_ua.uf2` over USB BOOTSEL. Connect UART0 (`115200 8N1`, GP0/GP1) to pass runtime arguments at the `args>` prompt:
+Optionally pass `-DWIFI_SSID="YourSSID" -DWIFI_PASSWORD="YourPassword"` to embed credentials at build time, or omit them to be prompted interactively at boot.
+
+Flash `build-pico-wifi/pico_ua.uf2` (or `netcheck.uf2`) over USB BOOTSEL, then open the Pico W's **USB serial console** (`/dev/ttyACM0`, `/dev/cu.usbmodem*`, or COM port) or UART0 (`115200 8N1`, GP0/GP1):
 
 ```text
+wifi ssid> MyNetwork
+wifi pass> ********
+Connecting to Wi-Fi network MyNetwork...
+Connected, address 192.168.1.42
 args> -p 5060 -r 192.168.1.10:5060 -u pico -w secret --audio i2s
 ```
 
