@@ -128,6 +128,14 @@ PJ_BEGIN_DECL
 #   define PJMEDIA_AUDIO_DEV_HAS_NULL_AUDIO     0
 #endif
 
+/**
+ * This setting controls whether Raspberry Pi Pico (FreeRTOS/I2S) audio
+ * support should be included.
+ */
+#ifndef PJMEDIA_AUDIO_DEV_HAS_PICO_AUDIO
+#   define PJMEDIA_AUDIO_DEV_HAS_PICO_AUDIO     0
+#endif
+
 
 /**
  * This setting controls whether coreaudio support should be included.
