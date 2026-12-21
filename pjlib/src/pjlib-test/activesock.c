@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -471,7 +471,7 @@ static int activesock_close_send_cb_test(void)
     pj_activesock_t *asock1 = NULL, *asock2 = NULL;
     pj_activesock_cb cb;
     struct close_test_state state;
-    struct send_key op_keys[COUNT];
+    struct send_key *op_keys;
     pj_time_val delay = {0, 100};
     int pending_count = 0;
     unsigned i;
@@ -482,6 +482,9 @@ static int activesock_close_send_cb_test(void)
 
     pool = pj_pool_create(mem, "close_send_cb", 256, 256, NULL);
     PJ_TEST_NOT_NULL(pool, NULL, return -500);
+
+    /* Too big for the stack of small targets */
+    op_keys = (struct send_key*)pj_pool_calloc(pool, COUNT, sizeof(*op_keys));
 
     PJ_TEST_SUCCESS(app_socketpair(pj_AF_INET(), pj_SOCK_STREAM(), 0,
                                    &sock1, &sock2),

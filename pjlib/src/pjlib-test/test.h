@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -40,10 +40,13 @@
     #define APPLE_ASAN  0
 #endif
 #define GROUP_NETWORK               TEST_DEFAULT
-#if defined(PJ_SYMBIAN)
-#   define GROUP_FILE               0
-#else
-#   define GROUP_FILE               TEST_DEFAULT
+/* Define to 0 where there is no file system */
+#ifndef GROUP_FILE
+#   if defined(PJ_SYMBIAN)
+#       define GROUP_FILE           0
+#   else
+#       define GROUP_FILE           TEST_DEFAULT
+#   endif
 #endif
 
 #if defined(PJ_EXCLUDE_BENCHMARK_TESTS) && (PJ_EXCLUDE_BENCHMARK_TESTS==1)
@@ -73,8 +76,13 @@
 #define INCLUDE_POOL_PERF_TEST      (GROUP_LIBC && WITH_BENCHMARK)
 #define INCLUDE_STRING_TEST         GROUP_DATA_STRUCTURE
 #define INCLUDE_FIFOBUF_TEST        GROUP_DATA_STRUCTURE
-#define INCLUDE_RBTREE_TEST         GROUP_DATA_STRUCTURE
-#define INCLUDE_TIMER_TEST          GROUP_DATA_STRUCTURE
+/* Define to 0 on small targets: they need a few hundred KB of pool */
+#ifndef INCLUDE_RBTREE_TEST
+#   define INCLUDE_RBTREE_TEST      GROUP_DATA_STRUCTURE
+#endif
+#ifndef INCLUDE_TIMER_TEST
+#   define INCLUDE_TIMER_TEST       GROUP_DATA_STRUCTURE
+#endif
 #define INCLUDE_UNITTEST_TEST       GROUP_DATA_STRUCTURE
 #define INCLUDE_ATOMIC_TEST         GROUP_OS
 #define INCLUDE_MUTEX_TEST          (PJ_HAS_THREADS && GROUP_OS)
@@ -84,7 +92,10 @@
 #define INCLUDE_SOCK_TEST           GROUP_NETWORK
 #define INCLUDE_SOCK_PERF_TEST      (GROUP_NETWORK && WITH_BENCHMARK)
 #define INCLUDE_SELECT_TEST         GROUP_NETWORK
-#define INCLUDE_IOQUEUE_STRESS_TEST (PJ_HAS_THREADS && GROUP_NETWORK)
+/* Define to 0 on small targets: it runs up to 16 threads */
+#ifndef INCLUDE_IOQUEUE_STRESS_TEST
+#   define INCLUDE_IOQUEUE_STRESS_TEST (PJ_HAS_THREADS && GROUP_NETWORK)
+#endif
 #define INCLUDE_UDP_IOQUEUE_TEST    GROUP_NETWORK
 #define INCLUDE_TCP_IOQUEUE_TEST    GROUP_NETWORK
 #define INCLUDE_IOCP_UNREG_TEST     (PJ_HAS_THREADS && GROUP_NETWORK)

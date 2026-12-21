@@ -35,6 +35,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+#   include <lwip/netif.h>
+#   include <lwip/tcpip.h>
+#endif
+
 /* Set to 1 to enable tracing */
 #if 0
 #   include <pj/log.h>
@@ -391,6 +396,54 @@ static pj_status_t if_enum_by_af(int af, unsigned *p_cnt, pj_sockaddr ifs[])
     return (*p_cnt != 0) ? PJ_SUCCESS : PJ_ENOTFOUND;
 }
 
+#elif defined(PJ_HAS_LWIP) && PJ_HAS_LWIP != 0
+static pj_status_t if_enum_by_af(int af,
+                                 unsigned *p_cnt,
+                                 pj_sockaddr ifs[])
+{
+    struct netif *nif;
+    unsigned max;
+
+    PJ_ASSERT_RETURN(p_cnt && *p_cnt > 0 && ifs, PJ_EINVAL);
+    PJ_ASSERT_RETURN(af==PJ_AF_INET || af==PJ_AF_INET6, PJ_EINVAL);
+
+    max = *p_cnt;
+    *p_cnt = 0;
+
+    if (af != PJ_AF_INET)
+        return PJ_ENOTFOUND;
+
+    LOCK_TCPIP_CORE();
+    NETIF_FOREACH(nif) {
+        pj_uint32_t addr_h;
+
+        if (*p_cnt >= max)
+            break;
+
+        if (!netif_is_up(nif) || !netif_is_link_up(nif))
+            continue;
+
+#if PJ_IP_HELPER_IGNORE_LOOPBACK_IF
+        if (ip4_addr_isloopback(netif_ip4_addr(nif)))
+            continue;
+#endif
+
+        addr_h = pj_ntohl(ip4_addr_get_u32(netif_ip4_addr(nif)));
+        /* Ignore 0.0.0.0/8 and 192.0.0.0/29 (RFC 7335) */
+        if ((addr_h >> 24) == 0 || (addr_h >> 4) == 201326592)
+            continue;
+
+        pj_bzero(&ifs[*p_cnt], sizeof(ifs[0]));
+        ifs[*p_cnt].ipv4.sin_family = PJ_AF_INET;
+        ifs[*p_cnt].ipv4.sin_addr.s_addr = ip4_addr_get_u32(netif_ip4_addr(nif));
+        PJ_SOCKADDR_RESET_LEN(&ifs[*p_cnt]);
+        (*p_cnt)++;
+    }
+    UNLOCK_TCPIP_CORE();
+
+    return (*p_cnt != 0) ? PJ_SUCCESS : PJ_ENOTFOUND;
+}
+
 #else
 static pj_status_t if_enum_by_af(int af,
                                  unsigned *p_cnt,
@@ -455,6 +508,49 @@ PJ_DEF(pj_status_t) pj_enum_ip_interface(int af,
 PJ_DEF(pj_status_t) pj_enum_ip_route(unsigned *p_cnt,
                                      pj_ip_route_entry routes[])
 {
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP != 0
+    struct netif *nif;
+    unsigned max, cnt = 0;
+
+    PJ_ASSERT_RETURN(p_cnt && *p_cnt > 0 && routes, PJ_EINVAL);
+
+    max = *p_cnt;
+    pj_bzero(routes, sizeof(routes[0]) * max);
+
+    LOCK_TCPIP_CORE();
+    if (netif_default && netif_is_up(netif_default) &&
+        !ip4_addr_isany(netif_ip4_addr(netif_default)))
+    {
+        routes[cnt].ipv4.if_addr.s_addr =
+            ip4_addr_get_u32(netif_ip4_addr(netif_default));
+        routes[cnt].ipv4.dst_addr.s_addr = 0;
+        routes[cnt].ipv4.mask.s_addr = 0;
+        ++cnt;
+    }
+    NETIF_FOREACH(nif) {
+        pj_uint32_t addr, mask;
+
+        if (cnt >= max)
+            break;
+        if (!netif_is_up(nif) || !netif_is_link_up(nif))
+            continue;
+        if (ip4_addr_isany(netif_ip4_addr(nif)) ||
+            ip4_addr_isloopback(netif_ip4_addr(nif)))
+        {
+            continue;
+        }
+        addr = ip4_addr_get_u32(netif_ip4_addr(nif));
+        mask = ip4_addr_get_u32(netif_ip4_netmask(nif));
+        routes[cnt].ipv4.if_addr.s_addr = addr;
+        routes[cnt].ipv4.dst_addr.s_addr = addr & mask;
+        routes[cnt].ipv4.mask.s_addr = mask;
+        ++cnt;
+    }
+    UNLOCK_TCPIP_CORE();
+
+    *p_cnt = cnt;
+    return cnt ? PJ_SUCCESS : PJ_ENOTFOUND;
+#else
     pj_sockaddr itf;
     pj_status_t status;
 
@@ -473,6 +569,7 @@ PJ_DEF(pj_status_t) pj_enum_ip_route(unsigned *p_cnt,
     *p_cnt = 1;
 
     return PJ_SUCCESS;
+#endif
 }
 
 #if defined(PJ_LINUX) && PJ_LINUX!=0

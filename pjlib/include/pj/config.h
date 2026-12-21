@@ -134,6 +134,12 @@
 #   define PJ_WIN32 1
 #   include <pj/compat/os_win32.h>
 
+#elif defined(PJ_FREERTOS) && PJ_FREERTOS!=0
+    /*
+     * FreeRTOS with lwIP
+     */
+#   include <pj/compat/os_freertos.h>
+
 #elif defined(PJ_LINUX) || defined(linux) || defined(__linux)
     /*
      * Linux
@@ -294,7 +300,9 @@
 #       undef PJ_M_ARM64
 #       define PJ_M_ARM64               1
 #       define PJ_M_NAME                "arm64"
-#   endif 
+#   else
+#       define PJ_M_NAME                "arm"
+#   endif
 
 #elif defined (PJ_M_POWERPC) || defined(__powerpc) || defined(__powerpc__) || \
         defined(__POWERPC__) || defined(__ppc__) || defined(_M_PPC) || \
