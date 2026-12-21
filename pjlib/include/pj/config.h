@@ -170,6 +170,11 @@
      * RTEMS
      */
 #  include <pj/compat/os_rtems.h>
+#elif defined(PJ_FREERTOS) && PJ_FREERTOS!=0
+    /*
+     * FreeRTOS with lwIP
+     */
+#  include <pj/compat/os_freertos.h>
 #else
 #   error "Please specify target os."
 #endif
@@ -294,7 +299,9 @@
 #       undef PJ_M_ARM64
 #       define PJ_M_ARM64               1
 #       define PJ_M_NAME                "arm64"
-#   endif 
+#   else
+#       define PJ_M_NAME                "arm"
+#   endif
 
 #elif defined (PJ_M_POWERPC) || defined(__powerpc) || defined(__powerpc__) || \
         defined(__POWERPC__) || defined(__ppc__) || defined(_M_PPC) || \

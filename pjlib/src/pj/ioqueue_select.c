@@ -411,7 +411,8 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
     if (fcntl_set_nonblock(sock) < 0) {
 #elif defined(PJ_WIN32) && PJ_WIN32!=0 || \
     defined(PJ_WIN64) && PJ_WIN64 != 0 || \
-    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
+    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0 || \
+    defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
     if (ioctlsocket(sock, FIONBIO, &value)) {
 #else
     if (ioctl((int)sock, FIONBIO, &value)) {
@@ -891,7 +892,8 @@ static pj_status_t replace_udp_sock(pj_ioqueue_key_t *h)
     if (fcntl_set_nonblock(new_sock) < 0) {
 #elif defined(PJ_WIN32) && PJ_WIN32!=0 || \
     defined(PJ_WIN64) && PJ_WIN64 != 0 || \
-    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
+    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0 || \
+    defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
     if (ioctlsocket(new_sock, FIONBIO, &val)) {
 #else
     if (ioctl(new_sock, FIONBIO, &val)) {
@@ -1091,7 +1093,11 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
         }
 
 #if PJ_HAS_TCP
+        /* A failed connect() may be in both sets (e.g. with lwIP), and
+         * the writable event above already completes it.
+         */
         if (key_has_pending_connect(h) && PJ_FD_ISSET(h->fd, &xfdset) &&
+            !PJ_FD_ISSET(h->fd, &wfdset) &&
             !IS_CLOSING(h) && event_cnt < MAX_EVENTS)
         {
 #if PJ_IOQUEUE_HAS_SAFE_UNREG

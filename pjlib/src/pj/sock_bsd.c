@@ -25,6 +25,10 @@
 #include <pj/errno.h>
 #include <pj/unicode.h>
 
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+#   include <lwip/netif.h>
+#endif
+
 #if 0
     /* Enable some tracing */
     #include <pj/log.h>
@@ -49,7 +53,11 @@
  * The values here are indexed based on pj_addr_family.
  */
 const pj_uint16_t PJ_AF_UNSPEC  = AF_UNSPEC;
+#ifdef AF_UNIX
 const pj_uint16_t PJ_AF_UNIX    = AF_UNIX;
+#else
+const pj_uint16_t PJ_AF_UNIX    = 0xFFFF;
+#endif
 const pj_uint16_t PJ_AF_INET    = AF_INET;
 const pj_uint16_t PJ_AF_INET6   = AF_INET6;
 #ifdef AF_PACKET
@@ -522,6 +530,17 @@ PJ_DEF(const pj_str_t*) pj_gethostname(void)
     PJ_CHECK_STACK();
 
     if (hostname.ptr == NULL) {
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+        /* lwIP has no gethostname(), but interfaces may have a name */
+        const char *name = NULL;
+#   if LWIP_NETIF_HOSTNAME
+        if (netif_default)
+            name = netif_get_hostname(netif_default);
+#   endif
+        pj_ansi_strxcpy(buf, name ? name : "lwip", sizeof(buf));
+        hostname.ptr = buf;
+        hostname.slen = pj_ansi_strlen(buf);
+#else
         hostname.ptr = buf;
         if (gethostname(buf, sizeof(buf)) != 0) {
             hostname.ptr[0] = '\0';
@@ -529,6 +548,7 @@ PJ_DEF(const pj_str_t*) pj_gethostname(void)
         } else {
             hostname.slen = strlen(buf);
         }
+#endif
     }
     return &hostname;
 }
@@ -618,6 +638,14 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
     {
         *sock = PJ_INVALID_SOCKET;
         return PJ_ENOTSUP;
+    }
+#endif
+
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+    /* lwIP makes an IPv4 socket for a family it doesn't know */
+    if (af != PJ_AF_INET && (af != PJ_AF_INET6 || !LWIP_IPV6)) {
+        *sock = PJ_INVALID_SOCKET;
+        return PJ_EAFNOTSUP;
     }
 #endif
 
@@ -712,7 +740,8 @@ PJ_DEF(pj_status_t) pj_sock_close(pj_sock_t sock)
     PJ_CHECK_STACK();
 #if defined(PJ_WIN32) && PJ_WIN32!=0 || \
     defined(PJ_WIN64) && PJ_WIN64 != 0 || \
-    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
+    defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0 || \
+    defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
     rc = closesocket(sock);
 #else
     rc = close((int)sock);

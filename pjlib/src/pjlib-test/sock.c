@@ -962,8 +962,12 @@ static int socketpair_test()
         return rc;
 #endif
 
-    /* AF_INET6 */
+    /* AF_INET6, unless the stack has no IPv6 (e.g. lwIP without it) */
     rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_DGRAM(), 0);
+    if (rc == PJ_EAFNOTSUP) {
+        PJ_LOG(2, ("test", "Not support AF_INET6"));
+        return 0;
+    }
     if (rc != PJ_SUCCESS)
         return rc;
 #if PJ_HAS_TCP

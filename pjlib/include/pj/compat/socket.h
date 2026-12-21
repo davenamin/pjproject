@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -145,6 +145,22 @@
 
 #if defined(PJ_HAS_SYS_SOCKIO_H) && PJ_HAS_SYS_SOCKIO_H != 0
 #   include <sys/sockio.h>
+#endif
+
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP != 0
+#   include <lwip/sockets.h>
+#   include <lwip/netdb.h>
+#   include <lwip/inet.h>
+    /* Other settings would turn socket names into macros everywhere */
+#   if !LWIP_SOCKET || LWIP_COMPAT_SOCKETS != 2 || LWIP_POSIX_SOCKETS_IO_NAMES
+#       error "PJLIB needs LWIP_SOCKET=1, LWIP_COMPAT_SOCKETS=2 and " \
+              "LWIP_POSIX_SOCKETS_IO_NAMES=0 in lwipopts.h"
+#   endif
+    /* Without IPv6, lwIP makes AF_INET6 equal to AF_UNSPEC */
+#   if !LWIP_IPV6
+#       undef AF_INET6
+#       define AF_INET6     10
+#   endif
 #endif
 
 

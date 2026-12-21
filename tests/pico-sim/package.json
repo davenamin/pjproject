@@ -1,0 +1,12 @@
+{
+  "name": "pjproject-pico-sim",
+  "private": true,
+  "description": "Runs pjproject's Raspberry Pi Pico firmware in the rp2040js emulator",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "rp2040js": "1.4.4"
+  }
+}
