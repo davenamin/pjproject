@@ -451,6 +451,17 @@ def check_footprint_gate(wifi_build: Path, sim_mem_stats: dict) -> None:
     elf = wifi_build / "pico_ua.elf"
     secs = elf_sections(elf)
 
+    # Guard against pico_cyw43_arch's -DLWIP_PROVIDE_ERRNO=1 splitting lwIP's
+    # global `errno` from newlib's per-task `(*__errno())` used by PJLIB.
+    sock_objs = list(wifi_build.rglob("sockets.c.o"))
+    if sock_objs:
+        nm_out = subprocess.check_output(
+            ["arm-none-eabi-nm", str(sock_objs[0])], text=True
+        )
+        assert " U __errno" in nm_out and " U errno\n" not in nm_out, (
+            f"lwIP sockets.c.o uses global errno instead of newlib __errno:\n{nm_out}"
+        )
+
     flash_bytes = (
         secs.get(".boot2", 0) +
         secs.get(".text", 0) +
