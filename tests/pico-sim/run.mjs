@@ -28,6 +28,7 @@ const { values: opt } = parseArgs({
     'i2s-mic': { type: 'string' },
     'i2s-dac': { type: 'string' },
     'pwm-capture': { type: 'string' },
+    stdin: { type: 'boolean', default: false },
     quiet: { type: 'boolean', default: false },
     verbose: { type: 'boolean', default: false },
   },
@@ -232,6 +233,12 @@ console0.onByte = (b) => {
     if (line === ARGS_PROMPT) console0.write(Buffer.from(opt.args + '\r'));
   }
 };
+
+if (opt.stdin) {
+  process.stdin.on('data', (chunk) => {
+    if (!finished) console0.write(chunk);
+  });
+}
 
 if (opt.net) {
   netsim = new NetSim(new UartLink(mcu, 1), {

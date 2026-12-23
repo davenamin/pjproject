@@ -93,6 +93,28 @@ Connected, address 192.168.1.42
 args> -p 5060 -r 192.168.1.10:5060 -u pico -w secret --audio i2s
 ```
 
+### Standalone Toy Phone Firmware (`toy_phone`)
+
+`toy_phone.uf2` is a battery-friendly, headless Wi-Fi toy phone built directly on this PJSIP port (685.9 KB Flash, 47.1 KB SRAM headroom):
+
+- **Auto-STA / AP fallback**: Scans for `TOY_WIFI_SSID` on boot (with randomized jitter) and hosts that SSID at `192.168.4.1` with a built-in DHCP server if not found. Never blocks waiting for USB serial.
+- **Serverless peer discovery & Ring-All**: Discovers other toy phones via UDP port `5061`. Pressing `CALL` rings all idle phones in parallel; the first to press `CALL` answers 1-on-1 (G.711 over INMP441 + MAX98357A) and the others receive `CANCEL`.
+- **Controls & LEDs** (override any pin or default in `pjsip-apps/src/pico/toy_phone/toy_phone_config.h` or via CMake):
+  - `GP10`–`GP13`: I2S (`BCLK`, `LRCLK`, `DOUT` → MAX98357A, `DIN` ← INMP441)
+  - `GP14`: `CALL` button → `GND` (call / answer / cancel / hangup)
+  - `GP15` / `GP16`: optional `VOL+` / `VOL-` buttons → `GND`
+  - `GP17`: 1 or 2 daisy-chained **WS2812B** LEDs (amber pulse = Wi-Fi boot, blue = alone on hotspot, green = peer online, slow green blink = calling, fast cyan flash + ringtone = incoming call, teal = active call, red flash = busy/no peer)
+
+Configure Wi-Fi name, password, volume, gain, or LED count at CMake time:
+
+```bash
+cmake -G Ninja -S pjsip-apps/src/pico -B build-pico-wifi \
+  -DPICO_BOARD=pico_w -DPICO_NET=wifi \
+  -DTOY_WIFI_SSID="ToyPhoneNet" -DTOY_WIFI_PASSWORD="toyphone123" \
+  -DTOY_DEFAULT_SPK_VOL=60 -DTOY_MIC_GAIN_DB=18 -DTOY_WS2812_COUNT=2
+cmake --build build-pico-wifi --target toy_phone
+```
+
 ### Simulator Firmware (`PICO_NET=sim`, for `rp2040js`)
 
 ```bash
@@ -126,6 +148,9 @@ Runs the actual compiled ARM Thumb `pico_ua.bin` / `netcheck.bin` / `pjlib_test.
 ```bash
 ./tests/pico-sim/setup.sh   # one-time: installs rp2040js + B1 bootrom
 python3 tests/pico-sim/test_pico_voip.py \
+  --sim-build build-pico-sim \
+  --wifi-build build-pico-wifi
+python3 tests/pico-sim/test_toy_phone.py \
   --sim-build build-pico-sim \
   --wifi-build build-pico-wifi
 ```

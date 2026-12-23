@@ -613,6 +613,8 @@ int app_main(int argc, char *argv[])
     inv_cb.on_media_update = &call_on_media_update;
     status = pjsip_inv_usage_init(g.sip_endpt, &inv_cb);
     if (status != PJ_SUCCESS) { rc = 7; goto done; }
+    status = pjsip_100rel_init_module(g.sip_endpt);
+    if (status != PJ_SUCCESS) { rc = 7; goto done; }
 
     status = pjsip_endpt_register_module(g.sip_endpt, &mod_pico_ua);
     if (status != PJ_SUCCESS) { rc = 8; goto done; }

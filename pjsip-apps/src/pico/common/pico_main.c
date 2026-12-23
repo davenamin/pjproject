@@ -205,6 +205,23 @@ static void app_task(void *arg)
     /* Seed C library rand() from RP2040 hardware entropy */
     srand(get_rand_32());
 
+#if PICO_APP_CUSTOM_BOOT
+#   if PICO_NET_WIFI
+    args[0] = "app";
+    args[1] = NULL;
+    argc = 1;
+    rc = app_main(argc, args);
+#   else
+    if (pico_net_init() != 0) {
+        printf("Network initialization failed\n");
+        rc = -1;
+    } else {
+        read_cmdline();
+        argc = split_cmdline();
+        rc = app_main(argc, args);
+    }
+#   endif
+#else
     pico_console_wait_ready();
 
     if (pico_net_init() != 0) {
@@ -215,6 +232,7 @@ static void app_task(void *arg)
         argc = split_cmdline();
         rc = app_main(argc, args);
     }
+#endif
 
     pico_app_print_stats();
     printf("\n%s %d\n", PICO_APP_EXIT_MARKER, rc);

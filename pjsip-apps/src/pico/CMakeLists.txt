@@ -164,3 +164,47 @@ target_link_libraries(pico_ua
   pico_i2s_hw
 )
 pico_app_target(pico_ua)
+
+# Standalone Toy Phone firmware (auto-STA/AP Wi-Fi, UDP discovery, Ring-All
+# SIP calling, CALL/VOL buttons, WS2812B status LEDs, INMP441 + MAX98357A I2S)
+set(TOY_WIFI_SSID "ToyPhoneNet" CACHE STRING "Toy phone Wi-Fi SSID to join or host")
+set(TOY_WIFI_PASSWORD "toyphone123" CACHE STRING "Toy phone Wi-Fi WPA2 password (empty for open)")
+set(TOY_DEFAULT_SPK_VOL "60" CACHE STRING "Toy phone default speaker volume (0-100)")
+set(TOY_MIC_GAIN_DB "18" CACHE STRING "Toy phone I2S mic gain in dB (0-48)")
+set(TOY_WS2812_COUNT "2" CACHE STRING "Number of WS2812B LEDs on TOY_PIN_WS2812 (1-4)")
+
+set(TOY_PHONE_SRCS
+  toy_phone/toy_phone.c
+  toy_phone/toy_net.c
+  toy_phone/toy_ui.c
+)
+if(PICO_NET STREQUAL "wifi")
+  list(APPEND TOY_PHONE_SRCS toy_phone/toy_dhcp.c)
+endif()
+
+add_executable(toy_phone ${TOY_PHONE_SRCS})
+pico_generate_pio_header(toy_phone ${CMAKE_CURRENT_LIST_DIR}/common/pico_i2s.pio)
+pico_generate_pio_header(toy_phone ${CMAKE_CURRENT_LIST_DIR}/toy_phone/ws2812.pio)
+target_include_directories(toy_phone PRIVATE ${CMAKE_CURRENT_LIST_DIR}/toy_phone)
+target_compile_definitions(toy_phone PRIVATE
+  PICO_APP_CUSTOM_BOOT=1
+  PICO_APP_TASK_STACK_SIZE=6144
+  configTOTAL_HEAP_SIZE=26624
+  PBUF_POOL_SIZE=8
+  MEM_SIZE=8192
+  TOY_WIFI_SSID=\"${TOY_WIFI_SSID}\"
+  TOY_WIFI_PASSWORD=\"${TOY_WIFI_PASSWORD}\"
+  TOY_DEFAULT_SPK_VOL=${TOY_DEFAULT_SPK_VOL}
+  TOY_MIC_GAIN_DB=${TOY_MIC_GAIN_DB}
+  TOY_WS2812_COUNT=${TOY_WS2812_COUNT}
+)
+target_link_libraries(toy_phone
+  pjproject_pjsip_ua
+  pjproject_pjsip
+  pjproject_pjmedia_codec
+  pjproject_pjmedia
+  pico_i2s_hw
+  pico_unique_id
+)
+pico_app_target(toy_phone)
+
