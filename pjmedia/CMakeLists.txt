@@ -1080,6 +1080,7 @@ add_library(pjmedia-audiodev
   $<$<BOOL:${PJ_WITH_CXX}>:src/pjmedia-audiodev/oboe_dev.cpp>
   src/pjmedia-audiodev/opensl_dev.c
   src/pjmedia-audiodev/pa_dev.c
+  src/pjmedia-audiodev/pico_dev.c
   $<$<BOOL:${PJ_WITH_CXX}>:src/pjmedia-audiodev/wasapi_dev.cpp>
   $<$<BOOL:${PJ_WITH_CXX}>:src/pjmedia-audiodev/wasapi_dev_win.cpp>
   src/pjmedia-audiodev/wmme_dev.c

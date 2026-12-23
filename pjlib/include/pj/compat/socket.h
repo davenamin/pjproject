@@ -156,6 +156,11 @@
 #       error "PJLIB needs LWIP_SOCKET=1, LWIP_COMPAT_SOCKETS=2 and " \
               "LWIP_POSIX_SOCKETS_IO_NAMES=0 in lwipopts.h"
 #   endif
+    /* PJLIB reads socket errors from the C library's errno */
+#   ifdef LWIP_PROVIDE_ERRNO
+#       error "PJLIB needs LWIP_PROVIDE_ERRNO undefined (in lwipopts.h, " \
+              "as some SDKs define it on the command line)"
+#   endif
     /* Without IPv6, lwIP makes AF_INET6 equal to AF_UNSPEC */
 #   if !LWIP_IPV6
 #       undef AF_INET6
