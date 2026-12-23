@@ -134,6 +134,12 @@
 #   define PJ_WIN32 1
 #   include <pj/compat/os_win32.h>
 
+#elif defined(PJ_FREERTOS) && PJ_FREERTOS!=0
+    /*
+     * FreeRTOS with lwIP
+     */
+#   include <pj/compat/os_freertos.h>
+
 #elif defined(PJ_LINUX) || defined(linux) || defined(__linux)
     /*
      * Linux
@@ -170,11 +176,6 @@
      * RTEMS
      */
 #  include <pj/compat/os_rtems.h>
-#elif defined(PJ_FREERTOS) && PJ_FREERTOS!=0
-    /*
-     * FreeRTOS with lwIP
-     */
-#  include <pj/compat/os_freertos.h>
 #else
 #   error "Please specify target os."
 #endif

@@ -30,7 +30,25 @@ int app_main(int argc, char *argv[]);
 /* Bring up lwIP and the network interface, returns 0 on success */
 int pico_net_init(void);
 
+/* Disable/restore Wi-Fi power-save during active RTP calls (no-op on sim/none) */
+void pico_net_set_low_latency(int enable);
+
+/* Print heap and stack high-water-mark telemetry */
+void pico_app_print_stats(void);
+
+/* Wait for USB serial connection (or any UART keypress) on interactive Wi-Fi builds */
+void pico_console_wait_ready(void);
+
+/* Read a line from stdio with optional echo masking (0=none, 1=plain, 2='*').
+ * first_timeout_ms == 0 waits indefinitely for the first character.
+ * Returns number of characters stored (excluding NUL).
+ */
+unsigned pico_console_readline(const char *prompt, char *buf, unsigned size,
+                               int echo_mode, unsigned first_timeout_ms,
+                               unsigned char_timeout_ms);
+
 /* Printed with the return value of app_main(), for test harnesses */
+#define PICO_APP_STATS_MARKER   "PICO-STATS:"
 #define PICO_APP_EXIT_MARKER    "PICO-APP-EXIT:"
 
 #endif

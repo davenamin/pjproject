@@ -519,7 +519,199 @@
 #     define PJSIP_MAX_NET_EVENTS       10
 #   endif
 
-#   define PJSUA_MAX_CALLS              512
+    #define PJSUA_MAX_CALLS              512
 
 #endif
+
+
+/*
+ * Raspberry Pi Pico W (RP2040, 264 KB SRAM, no FPU) on FreeRTOS + lwIP.
+ */
+#if defined(PJ_CONFIG_PICO) && PJ_CONFIG_PICO
+
+    #define PJ_TODO(x)
+
+    /*
+     * PJLIB settings
+     */
+    #ifndef PJ_HAS_FLOATING_POINT
+    #   define PJ_HAS_FLOATING_POINT            0
+    #endif
+    #ifndef PJ_HAS_IPV6
+    #   define PJ_HAS_IPV6                      0
+    #endif
+    #ifndef PJ_HAS_SSL_SOCK
+    #   define PJ_HAS_SSL_SOCK                  0
+    #endif
+    #ifndef PJ_IOQUEUE_MAX_HANDLES
+    #   define PJ_IOQUEUE_MAX_HANDLES           16
+    #endif
+    #ifndef PJ_IOQUEUE_HAS_SAFE_UNREG
+    #   define PJ_IOQUEUE_HAS_SAFE_UNREG        1
+    #endif
+    #ifndef PJ_THREAD_DEFAULT_STACK_SIZE
+    #   define PJ_THREAD_DEFAULT_STACK_SIZE     4096
+    #endif
+    #ifndef PJ_LOG_MAX_SIZE
+    #   define PJ_LOG_MAX_SIZE                  512
+    #endif
+    #define PJ_CRC32_HAS_TABLES                 0
+    #ifndef PJ_GRP_LOCK_POOL_SIZE
+    #   if PJ_HAS_THREADS
+    #       define PJ_GRP_LOCK_POOL_SIZE        512
+    #   else
+    #       define PJ_GRP_LOCK_POOL_SIZE        256
+    #   endif
+    #endif
+
+    /*
+     * PJSIP settings (sized for 1-2 concurrent calls in 264 KB SRAM)
+     */
+    #ifndef PJSIP_MAX_TSX_COUNT
+    #   define PJSIP_MAX_TSX_COUNT              15
+    #endif
+    #ifndef PJSIP_MAX_DIALOG_COUNT
+    #   define PJSIP_MAX_DIALOG_COUNT           15
+    #endif
+    #ifndef PJSIP_MAX_TIMER_COUNT
+    #   define PJSIP_MAX_TIMER_COUNT            32
+    #endif
+    #ifndef PJSIP_MAX_MODULE
+    #   define PJSIP_MAX_MODULE                 16
+    #endif
+    #ifndef PJSIP_MAX_RESOLVED_ADDRESSES
+    #   define PJSIP_MAX_RESOLVED_ADDRESSES     2
+    #endif
+    #define PJSIP_GENERIC_ARRAY_MAX_COUNT       16
+    #ifndef PJSIP_MAX_PKT_LEN
+    #   define PJSIP_MAX_PKT_LEN                2000
+    #endif
+    #define PJSIP_UDP_SO_SNDBUF_SIZE            0
+    #define PJSIP_UDP_SO_RCVBUF_SIZE            0
+    #ifndef PJSIP_HAS_TLS_TRANSPORT
+    #   define PJSIP_HAS_TLS_TRANSPORT          0
+    #endif
+
+    #ifndef PJSIP_POOL_LEN_ENDPT
+    #   if PJ_IOQUEUE_HAS_SAFE_UNREG
+    #       define PJSIP_POOL_LEN_ENDPT         8192
+    #   else
+    #       define PJSIP_POOL_LEN_ENDPT         4096
+    #   endif
+    #endif
+    #define PJSIP_POOL_INC_ENDPT                1024
+    #ifndef PJSIP_POOL_LEN_TDATA
+    #   define PJSIP_POOL_LEN_TDATA             2048
+    #endif
+    #define PJSIP_POOL_INC_TDATA                1024
+    #ifndef PJSIP_POOL_RDATA_LEN
+    #   define PJSIP_POOL_RDATA_LEN             2048
+    #endif
+    #define PJSIP_POOL_RDATA_INC                1024
+    #ifndef PJSIP_POOL_LEN_DIALOG
+    #   define PJSIP_POOL_LEN_DIALOG            2048
+    #endif
+    #define PJSIP_POOL_INC_DIALOG               1024
+    #define PJSIP_POOL_TSX_LEN                  1024
+    #define PJSIP_POOL_TSX_INC                  256
+
+    /*
+     * PJMEDIA settings (8 kHz G.711, no FPU, minimal RAM)
+     */
+    #ifndef PJMEDIA_HAS_G711_CODEC
+    #   define PJMEDIA_HAS_G711_CODEC           1
+    #endif
+    #ifndef PJMEDIA_HAS_G722_CODEC
+    #   define PJMEDIA_HAS_G722_CODEC           0
+    #endif
+    #ifndef PJMEDIA_HAS_L16_CODEC
+    #   define PJMEDIA_HAS_L16_CODEC            0
+    #endif
+    #define PJMEDIA_HAS_GSM_CODEC               0
+    #define PJMEDIA_HAS_ILBC_CODEC              0
+    #define PJMEDIA_HAS_SPEEX_CODEC             0
+    #define PJMEDIA_HAS_G7221_CODEC             0
+    #define PJMEDIA_HAS_OPUS_CODEC              0
+    #define PJMEDIA_HAS_SILK_CODEC              0
+    #define PJMEDIA_HAS_LYRA_CODEC              0
+    #define PJMEDIA_HAS_BCG729                  0
+    #define PJMEDIA_HAS_OPENCORE_AMRNB_CODEC    0
+    #define PJMEDIA_HAS_OPENCORE_AMRWB_CODEC    0
+    #define PJMEDIA_HAS_PASSTHROUGH_CODECS      0
+    #define PJMEDIA_HAS_INTEL_IPP               0
+
+    #ifndef PJMEDIA_CODEC_MGR_MAX_CODECS
+    #   define PJMEDIA_CODEC_MGR_MAX_CODECS     6
+    #endif
+    #define PJMEDIA_HAS_ALAW_ULAW_TABLE         0
+
+    #ifndef PJMEDIA_MAX_MTU
+    #   define PJMEDIA_MAX_MTU                  360
+    #endif
+    #ifndef PJMEDIA_MAX_MRU
+    #   define PJMEDIA_MAX_MRU                  512
+    #endif
+    #ifndef PJMEDIA_MAX_SDP_FMT
+    #   define PJMEDIA_MAX_SDP_FMT              16
+    #endif
+    #ifndef PJMEDIA_MAX_SDP_MEDIA
+    #   define PJMEDIA_MAX_SDP_MEDIA            4
+    #endif
+    #define PJMEDIA_CODEC_MAX_FMTP_CNT          4
+    #define PJMEDIA_TRANSPORT_SPECIFIC_INFO_MAXCNT 2
+    #define PJMEDIA_EVENT_MAX_EVENTS            4
+
+    #ifndef PJMEDIA_STREAM_SIZE
+    #   define PJMEDIA_STREAM_SIZE              4096
+    #endif
+    #define PJMEDIA_STREAM_INC                  1024
+    #ifndef PJMEDIA_POOL_LEN_ENDPT
+    #   define PJMEDIA_POOL_LEN_ENDPT           2048
+    #endif
+    #define PJMEDIA_POOL_INC_ENDPT              1024
+
+    #ifndef PJMEDIA_RESAMPLE_IMP
+    #   define PJMEDIA_RESAMPLE_IMP             PJMEDIA_RESAMPLE_NONE
+    #endif
+    #ifndef PJMEDIA_WSOLA_IMP
+    #   define PJMEDIA_WSOLA_IMP                PJMEDIA_WSOLA_IMP_WSOLA_LITE
+    #endif
+    #define PJMEDIA_CONF_THREADS                1
+
+    #define PJMEDIA_HAS_VIDEO                   0
+    #define PJMEDIA_HAS_SPEEX_AEC               0
+    #define PJMEDIA_HAS_WEBRTC_AEC              0
+    #define PJMEDIA_HAS_WEBRTC_AEC3             0
+    #define PJMEDIA_HAS_RTCP_XR                 0
+    #define PJMEDIA_STREAM_ENABLE_KA            0
+
+    #ifndef PJMEDIA_HAS_SRTP
+    #   define PJMEDIA_HAS_SRTP                 0
+    #endif
+    #define PJMEDIA_SRTP_HAS_SDES               1
+    #define PJMEDIA_SRTP_HAS_DTLS               0
+    #define PJMEDIA_SRTP_HAS_AES_CM_256         0
+    #define PJMEDIA_SRTP_HAS_AES_GCM_256        0
+    #define PJMEDIA_SRTP_HAS_AES_GCM_128        0
+
+    /* Audio devices */
+    #ifndef PJMEDIA_AUD_DEV_MAX_DEVS
+    #   define PJMEDIA_AUD_DEV_MAX_DEVS         4
+    #endif
+    #ifndef PJMEDIA_AUD_MAX_DRIVERS
+    #   define PJMEDIA_AUD_MAX_DRIVERS          4
+    #endif
+    #ifndef PJMEDIA_AUDIO_DEV_HAS_PICO_AUDIO
+    #   define PJMEDIA_AUDIO_DEV_HAS_PICO_AUDIO 1
+    #endif
+    #ifndef PJMEDIA_AUDIO_DEV_HAS_NULL_AUDIO
+    #   define PJMEDIA_AUDIO_DEV_HAS_NULL_AUDIO 1
+    #endif
+    #define PJMEDIA_AUDIO_DEV_HAS_PORTAUDIO     0
+    #define PJMEDIA_AUDIO_DEV_HAS_ALSA          0
+    #define PJMEDIA_AUDIO_DEV_HAS_WMME          0
+    #define PJMEDIA_HAS_LEGACY_SOUND_API        0
+
+#endif  /* PJ_CONFIG_PICO */
+
 

@@ -154,6 +154,15 @@ int app_main(int argc, char *argv[])
         return 1;
     }
 
+    {
+        pj_sockaddr local;
+        char ipbuf[PJ_INET6_ADDRSTRLEN];
+        if (pj_gethostip(pj_AF_INET(), &local) == PJ_SUCCESS) {
+            PJ_LOG(3, (THIS_FILE, "Local IP %s",
+                       pj_sockaddr_print(&local, ipbuf, sizeof(ipbuf), 0)));
+        }
+    }
+
     status = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock);
     if (status != PJ_SUCCESS) {
         PJ_PERROR(1, (THIS_FILE, status, "socket() failed"));

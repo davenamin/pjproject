@@ -78,7 +78,9 @@ typedef pj_int32_t pjmedia_aud_dev_index;
  */
 #define PJMEDIA_AUD_INVALID_DEV     -3
 
-#define PJMEDIA_AUD_MAX_DRIVERS 16
+#ifndef PJMEDIA_AUD_MAX_DRIVERS
+#   define PJMEDIA_AUD_MAX_DRIVERS 16
+#endif
 
 
 /** Forward declaration for pjmedia_aud_stream */

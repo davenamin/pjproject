@@ -37,15 +37,21 @@
 #endif
 #define HAS_SDP_NEG_TEST        1
 #define HAS_SDP_ATTR_TEST       1
-#define HAS_JBUF_TEST           1
+#ifndef HAS_JBUF_TEST
+#   define HAS_JBUF_TEST        1
+#endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
-#define HAS_CODEC_VECTOR_TEST   1
+#ifndef HAS_CODEC_VECTOR_TEST
+#   define HAS_CODEC_VECTOR_TEST 1
+#endif
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
 #define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
 #define HAS_TONE_DETECTOR_TEST  1
 #define HAS_TXT_STREAM_TEST     1
 #define HAS_AUDIO_STREAM_TEST   1
-#define HAS_AI_PORT_TEST        (PJ_HAS_THREADS && PJ_HAS_TCP)
+#ifndef HAS_AI_PORT_TEST
+#   define HAS_AI_PORT_TEST     (PJ_HAS_THREADS && PJ_HAS_TCP)
+#endif
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
 

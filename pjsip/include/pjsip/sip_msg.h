@@ -1190,7 +1190,9 @@ PJ_DECL(pjsip_generic_int_hdr*) pjsip_generic_int_hdr_init( pj_pool_t *pool,
 /* **************************************************************************/
 
 /** Maximum elements in the header array. */
-#define PJSIP_GENERIC_ARRAY_MAX_COUNT   32
+#ifndef PJSIP_GENERIC_ARRAY_MAX_COUNT
+#   define PJSIP_GENERIC_ARRAY_MAX_COUNT   32
+#endif
 
 /**
  * Generic array of string header.

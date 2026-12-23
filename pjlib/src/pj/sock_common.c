@@ -28,6 +28,12 @@
 #include <pj/string.h>
 #include <pj/compat/socket.h>
 
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+#   include <lwip/ip.h>
+#   include <lwip/netif.h>
+#   include <lwip/tcpip.h>
+#endif
+
 #if 0
     /* Enable some tracing */
     #include <pj/log.h>
@@ -1042,6 +1048,33 @@ PJ_DEF(pj_status_t) pj_getipinterface(int af,
     }
 
     /* Create UDP socket and connect() to the destination IP */
+#if defined(PJ_HAS_LWIP) && PJ_HAS_LWIP!=0
+    PJ_UNUSED_ARG(fd);
+    PJ_UNUSED_ARG(len);
+
+    pj_bzero(itf_addr, sizeof(*itf_addr));
+    if (af == PJ_AF_INET) {
+        ip4_addr_t dest;
+        struct netif *nif;
+
+        ip4_addr_set_u32(&dest, dst_addr.ipv4.sin_addr.s_addr);
+        LOCK_TCPIP_CORE();
+        nif = ip4_route(&dest);
+        if (nif && netif_is_up(nif) && !ip4_addr_isany(netif_ip4_addr(nif))) {
+            itf_addr->ipv4.sin_family = PJ_AF_INET;
+            itf_addr->ipv4.sin_addr.s_addr = ip4_addr_get_u32(netif_ip4_addr(nif));
+            PJ_SOCKADDR_RESET_LEN(itf_addr);
+            status = PJ_SUCCESS;
+        } else {
+            status = PJ_ENOTFOUND;
+        }
+        UNLOCK_TCPIP_CORE();
+        if (status != PJ_SUCCESS)
+            return status;
+    } else {
+        return PJ_EAFNOTSUP;
+    }
+#else
     status = pj_sock_socket(af, pj_SOCK_DGRAM(), 0, &fd);
     if (status != PJ_SUCCESS) {
         return status;
@@ -1061,6 +1094,7 @@ PJ_DEF(pj_status_t) pj_getipinterface(int af,
     }
 
     pj_sock_close(fd);
+#endif
 
     /* Check that the address returned is not zero */
     pj_bzero(zero, sizeof(zero));

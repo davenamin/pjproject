@@ -11,7 +11,10 @@
 #   none   lwIP's loopback interface only
 cmake_minimum_required(VERSION 3.13)
 
-include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+if(NOT PICO_SDK_PATH AND DEFINED ENV{PICO_SDK_PATH})
+  set(PICO_SDK_PATH $ENV{PICO_SDK_PATH} CACHE PATH "Path to the Pico SDK")
+endif()
+include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 
 if(NOT FREERTOS_KERNEL_PATH AND DEFINED ENV{FREERTOS_KERNEL_PATH})
   set(FREERTOS_KERNEL_PATH $ENV{FREERTOS_KERNEL_PATH})
@@ -49,10 +52,13 @@ target_include_directories(pico_app_common INTERFACE
 )
 target_link_libraries(pico_app_common INTERFACE
   pico_stdlib
+  pico_rand
   FreeRTOS-Kernel-Heap4
 )
 # PJLIB handles malloc() failing, rather than the SDK's panic
 target_compile_definitions(pico_app_common INTERFACE PICO_MALLOC_PANIC=0)
+target_compile_options(pico_app_common INTERFACE -Os -ffunction-sections -fdata-sections)
+target_link_options(pico_app_common INTERFACE -Wl,--gc-sections)
 if(PICO_NET STREQUAL "wifi")
   if(NOT WIFI_SSID)
     message(WARNING "WIFI_SSID is not set")
@@ -79,6 +85,13 @@ else()
   message(FATAL_ERROR "Unknown PICO_NET ${PICO_NET}")
 endif()
 
+if(PICO_NET STREQUAL "wifi")
+  set(_pico_usb_default ON)
+else()
+  set(_pico_usb_default OFF)
+endif()
+option(PICO_STDIO_USB "Enable USB CDC serial console alongside UART0" ${_pico_usb_default})
+
 function(pico_app_target target)
   # The application's include directories come first, for its
   # FreeRTOSConfig.h, lwipopts.h and pj/config_site.h
@@ -86,7 +99,11 @@ function(pico_app_target target)
     ${CMAKE_CURRENT_LIST_DIR}/config)
   target_link_libraries(${target} pico_app_common)
   pico_enable_stdio_uart(${target} 1)
-  pico_enable_stdio_usb(${target} 0)
+  if(PICO_STDIO_USB)
+    pico_enable_stdio_usb(${target} 1)
+  else()
+    pico_enable_stdio_usb(${target} 0)
+  endif()
   pico_add_extra_outputs(${target})
 endfunction()
 
@@ -114,3 +131,35 @@ pico_app_target(pjlib_test)
 add_executable(netcheck netcheck/netcheck.c)
 target_link_libraries(netcheck pjproject_pjlib)
 pico_app_target(netcheck)
+
+# RP2040 PIO I2S + DMA hardware audio shim (linked into pico_ua for both
+# sim and wifi builds so its flash and 5 KB static DMA buffer RAM are always
+# measured in the budget)
+add_library(pico_i2s_hw INTERFACE)
+target_sources(pico_i2s_hw INTERFACE
+  ${CMAKE_CURRENT_LIST_DIR}/common/pico_i2s_hw.c
+)
+target_link_libraries(pico_i2s_hw INTERFACE
+  hardware_pio
+  hardware_dma
+  hardware_irq
+  hardware_clocks
+)
+
+# Pico W SIP + G.711 RTP + I2S audio user agent
+add_executable(pico_ua pico_ua/pico_ua.c)
+pico_generate_pio_header(pico_ua ${CMAKE_CURRENT_LIST_DIR}/common/pico_i2s.pio)
+target_compile_definitions(pico_ua PRIVATE
+  PICO_APP_TASK_STACK_SIZE=6144
+  configTOTAL_HEAP_SIZE=26624
+  PBUF_POOL_SIZE=8
+  MEM_SIZE=8192
+)
+target_link_libraries(pico_ua
+  pjproject_pjsip_ua
+  pjproject_pjsip
+  pjproject_pjmedia_codec
+  pjproject_pjmedia
+  pico_i2s_hw
+)
+pico_app_target(pico_ua)

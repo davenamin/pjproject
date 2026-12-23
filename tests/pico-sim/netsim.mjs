@@ -118,9 +118,8 @@ export class NetSim {
   }
 
   close() {
-    for (const s of [...this.forwards.values(), ...this.nat.values()]) {
-      s.close();
-    }
+    for (const s of this.forwards.values()) s.close();
+    for (const e of this.nat.values()) e.sock.close();
   }
 
   mapIn(addr) {
@@ -196,18 +195,36 @@ export class NetSim {
   udpOut(sport, dst, dport, data) {
     const addr = this.mapOut(dst);
     if (!addr) return;
-    let sock = this.forwards.get(sport) ?? this.nat.get(sport);
+    let sock = this.forwards.get(sport);
     if (!sock) {
-      const s = createSocket('udp4');
-      s.on('message', (msg, rinfo) => {
-        const from = rinfo.address === this.dnsServer && rinfo.port === 53 ?
-                     DNS_IP : this.mapIn(rinfo.address);
-        this.toPico(from, rinfo.port, sport, msg);
-      });
-      s.on('error', (e) => this.opt.log(`udp pico:${sport}: ${e.message}`));
-      s.bind(0);
-      this.nat.set(sport, s);
-      sock = s;
+      let entry = this.nat.get(sport);
+      if (!entry) {
+        if (this.nat.size >= 64) {
+          const now = Date.now();
+          for (const [k, v] of this.nat) {
+            if (now - v.lastUsed > 60_000 || this.nat.size >= 64) {
+              v.sock.close();
+              this.nat.delete(k);
+              if (this.nat.size < 64) break;
+            }
+          }
+        }
+        const s = createSocket('udp4');
+        s.on('message', (msg, rinfo) => {
+          const e = this.nat.get(sport);
+          if (e) e.lastUsed = Date.now();
+          const from = rinfo.address === this.dnsServer && rinfo.port === 53 ?
+                       DNS_IP : this.mapIn(rinfo.address);
+          this.toPico(from, rinfo.port, sport, msg);
+        });
+        s.on('error', (e) => this.opt.log(`udp pico:${sport}: ${e.message}`));
+        s.bind(0);
+        entry = { sock: s, lastUsed: Date.now() };
+        this.nat.set(sport, entry);
+      } else {
+        entry.lastUsed = Date.now();
+      }
+      sock = entry.sock;
     }
     sock.send(data, dport, addr);
   }

@@ -38,6 +38,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
+#include "event_groups.h"
 
 #if !PJ_HAS_THREADS
 #   error "os_core_freertos.c requires PJ_HAS_THREADS"
@@ -76,6 +77,7 @@ struct pj_thread_t
     SemaphoreHandle_t   done_sem;
 
     void               *tls[PJ_FREERTOS_MAX_TLS];
+    pj_uint16_t         tls_gen[PJ_FREERTOS_MAX_TLS];
 };
 
 PJ_STATIC_ASSERT(sizeof(pj_thread_desc) >= sizeof(pj_thread_t),
@@ -91,6 +93,9 @@ struct pj_atomic_t
 struct pj_mutex_t
 {
     SemaphoreHandle_t   sem;
+#if configSUPPORT_STATIC_ALLOCATION
+    StaticSemaphore_t   sem_buf;
+#endif
     pj_bool_t           recursive;
     char                obj_name[PJ_MAX_OBJ_NAME];
 #if PJ_DEBUG
@@ -103,24 +108,37 @@ struct pj_mutex_t
 struct pj_sem_t
 {
     SemaphoreHandle_t   sem;
+#if configSUPPORT_STATIC_ALLOCATION
+    StaticSemaphore_t   sem_buf;
+#endif
     char                obj_name[PJ_MAX_OBJ_NAME];
 };
 #endif
 
 #if defined(PJ_HAS_EVENT_OBJ) && PJ_HAS_EVENT_OBJ != 0
-/* Waiters block on 'wake'. A setter decides, under 'lock', how many waiters
- * it releases, removes them from 'waiting' and gives that many tokens.
- * Which waiters take the tokens does not matter: exactly that many return
- * success, and a waiter that times out removes itself only when it finds
- * no token left for it.
+/* Manual-reset events use a FreeRTOS EventGroup so set/reset/pulse wake all
+ * waiting tasks atomically without token stealing. Auto-reset events use a
+ * mutex + counting semaphore so exactly one waiter is released per signal.
  */
 struct pj_event_t
 {
+    pj_bool_t           auto_reset;
+    /* Manual-reset event state */
+    EventGroupHandle_t  eg;
+    /* Auto-reset event state */
     SemaphoreHandle_t   lock;
     SemaphoreHandle_t   wake;
-    pj_bool_t           auto_reset;
     pj_bool_t           signaled;
     unsigned            waiting;
+#if configSUPPORT_STATIC_ALLOCATION
+    union {
+        StaticEventGroup_t  eg_buf;
+        struct {
+            StaticSemaphore_t lock_buf;
+            StaticSemaphore_t wake_buf;
+        } ar;
+    } storage;
+#endif
 };
 #endif
 
@@ -131,6 +149,10 @@ struct pj_barrier_t
 {
     SemaphoreHandle_t   lock;
     SemaphoreHandle_t   gate[2];
+#if configSUPPORT_STATIC_ALLOCATION
+    StaticSemaphore_t   lock_buf;
+    StaticSemaphore_t   gate_buf[2];
+#endif
     unsigned            count;
     unsigned            trip_count;
     unsigned            generation;
@@ -140,6 +162,7 @@ static int initialized;
 static pj_thread_desc main_thread_desc;
 static pj_mutex_t critical_section;
 static pj_uint32_t tls_used;
+static pj_uint16_t tls_gen[PJ_FREERTOS_MAX_TLS];
 
 static unsigned atexit_count;
 static void (*atexit_func[32])(void);
@@ -370,8 +393,10 @@ PJ_DEF(pj_status_t) pj_thread_register(const char *cstr_thread_name,
         thread->signature2 = SIGNATURE2;
 
         /* Thread local variables belong to the task, not the record */
-        if (old)
+        if (old) {
             pj_memcpy(thread->tls, old->tls, sizeof(thread->tls));
+            pj_memcpy(thread->tls_gen, old->tls_gen, sizeof(thread->tls_gen));
+        }
     }
 
     if (cstr_thread_name &&
@@ -425,8 +450,13 @@ static void thread_main(void *param)
      * frees the task at once, while a task deleting itself is freed by the
      * idle task, which busy tasks of higher priority starve.
      */
-    for (;;)
+    for (;;) {
+#if defined(INCLUDE_vTaskSuspend) && INCLUDE_vTaskSuspend
+        vTaskSuspend(NULL);
+#else
         vTaskDelay(portMAX_DELAY);
+#endif
+    }
 }
 
 /* Delete the task of a created thread that has finished */
@@ -764,6 +794,9 @@ PJ_DEF(pj_status_t) pj_thread_local_alloc(long *p_index)
     for (i = 0; i < PJ_FREERTOS_MAX_TLS; ++i) {
         if ((tls_used & (1UL << i)) == 0) {
             tls_used |= (1UL << i);
+            /* Advance generation (skipping 0) so existing threads read NULL */
+            if (++tls_gen[i] == 0)
+                ++tls_gen[i];
             break;
         }
     }
@@ -794,6 +827,7 @@ PJ_DEF(pj_status_t) pj_thread_local_set(long index, void *value)
         return PJ_EINVALIDOP;
 
     rec->tls[index] = value;
+    rec->tls_gen[index] = tls_gen[index];
     return PJ_SUCCESS;
 }
 
@@ -802,7 +836,9 @@ PJ_DEF(void*) pj_thread_local_get(long index)
     pj_thread_t *rec = get_thread_rec();
 
     PJ_ASSERT_RETURN(index >= 0 && index < PJ_FREERTOS_MAX_TLS, NULL);
-    return rec ? rec->tls[index] : NULL;
+    if (!rec || rec->tls_gen[index] != tls_gen[index])
+        return NULL;
+    return rec->tls[index];
 }
 
 /*
@@ -824,8 +860,14 @@ PJ_DEF(void) pj_leave_critical_section(void)
 static pj_status_t init_mutex(pj_mutex_t *mutex, const char *name, int type)
 {
     mutex->recursive = (type == PJ_MUTEX_RECURSE);
+#if configSUPPORT_STATIC_ALLOCATION
+    mutex->sem = mutex->recursive ?
+                     xSemaphoreCreateRecursiveMutexStatic(&mutex->sem_buf) :
+                     xSemaphoreCreateMutexStatic(&mutex->sem_buf);
+#else
     mutex->sem = mutex->recursive ? xSemaphoreCreateRecursiveMutex() :
                                     xSemaphoreCreateMutex();
+#endif
     if (!mutex->sem)
         return PJ_ENOMEM;
 
@@ -983,7 +1025,12 @@ PJ_DEF(pj_status_t) pj_sem_create(pj_pool_t *pool,
     sem = PJ_POOL_ALLOC_T(pool, pj_sem_t);
     PJ_ASSERT_RETURN(sem, PJ_ENOMEM);
 
+#if configSUPPORT_STATIC_ALLOCATION
+    sem->sem = xSemaphoreCreateCountingStatic(SEM_MAX_COUNT, initial,
+                                              &sem->sem_buf);
+#else
     sem->sem = xSemaphoreCreateCounting(SEM_MAX_COUNT, initial);
+#endif
     if (!sem->sem)
         return PJ_ENOMEM;
 
@@ -1035,6 +1082,8 @@ PJ_DEF(pj_status_t) pj_sem_destroy(pj_sem_t *sem)
  */
 #if defined(PJ_HAS_EVENT_OBJ) && PJ_HAS_EVENT_OBJ != 0
 
+#define EVENT_BIT   ((EventBits_t)1)
+
 PJ_DEF(pj_status_t) pj_event_create(pj_pool_t *pool, const char *name,
                                     pj_bool_t manual_reset, pj_bool_t initial,
                                     pj_event_t **ptr_event)
@@ -1047,24 +1096,42 @@ PJ_DEF(pj_status_t) pj_event_create(pj_pool_t *pool, const char *name,
     event = PJ_POOL_ZALLOC_T(pool, pj_event_t);
     PJ_ASSERT_RETURN(event, PJ_ENOMEM);
 
-    event->lock = xSemaphoreCreateMutex();
-    if (!event->lock)
-        return PJ_ENOMEM;
-
-    event->wake = xSemaphoreCreateCounting(SEM_MAX_COUNT, 0);
-    if (!event->wake) {
-        vSemaphoreDelete(event->lock);
-        return PJ_ENOMEM;
-    }
-
     event->auto_reset = !manual_reset;
-    event->signaled = initial;
+
+    if (manual_reset) {
+#if configSUPPORT_STATIC_ALLOCATION
+        event->eg = xEventGroupCreateStatic(&event->storage.eg_buf);
+#else
+        event->eg = xEventGroupCreate();
+#endif
+        if (!event->eg)
+            return PJ_ENOMEM;
+        if (initial)
+            xEventGroupSetBits(event->eg, EVENT_BIT);
+    } else {
+#if configSUPPORT_STATIC_ALLOCATION
+        event->lock = xSemaphoreCreateMutexStatic(&event->storage.ar.lock_buf);
+        event->wake = xSemaphoreCreateCountingStatic(SEM_MAX_COUNT, 0,
+                                                     &event->storage.ar.wake_buf);
+#else
+        event->lock = xSemaphoreCreateMutex();
+        event->wake = xSemaphoreCreateCounting(SEM_MAX_COUNT, 0);
+#endif
+        if (!event->lock || !event->wake) {
+            if (event->wake)
+                vSemaphoreDelete(event->wake);
+            if (event->lock)
+                vSemaphoreDelete(event->lock);
+            return PJ_ENOMEM;
+        }
+        event->signaled = initial;
+    }
 
     *ptr_event = event;
     return PJ_SUCCESS;
 }
 
-/* Release up to 'max' current waiters. Called with the lock held. */
+/* Release up to 'max' current waiters on an auto-reset event. Called with lock held. */
 static void event_release_waiters(pj_event_t *event, unsigned max)
 {
     unsigned n = event->waiting < max ? event->waiting : max;
@@ -1080,10 +1147,15 @@ static pj_status_t event_wait(pj_event_t *event, TickType_t timeout)
 
     PJ_ASSERT_RETURN(event, PJ_EINVAL);
 
+    if (!event->auto_reset) {
+        EventBits_t bits = xEventGroupWaitBits(event->eg, EVENT_BIT,
+                                               pdFALSE, pdFALSE, timeout);
+        return (bits & EVENT_BIT) ? PJ_SUCCESS : PJ_ETIMEDOUT;
+    }
+
     xSemaphoreTake(event->lock, portMAX_DELAY);
     if (event->signaled) {
-        if (event->auto_reset)
-            event->signaled = PJ_FALSE;
+        event->signaled = PJ_FALSE;
         xSemaphoreGive(event->lock);
         return PJ_SUCCESS;
     }
@@ -1129,16 +1201,16 @@ PJ_DEF(pj_status_t) pj_event_set(pj_event_t *event)
 {
     PJ_ASSERT_RETURN(event, PJ_EINVAL);
 
-    xSemaphoreTake(event->lock, portMAX_DELAY);
-    if (event->auto_reset) {
-        if (event->waiting)
-            event_release_waiters(event, 1);
-        else
-            event->signaled = PJ_TRUE;
-    } else {
-        event->signaled = PJ_TRUE;
-        event_release_waiters(event, event->waiting);
+    if (!event->auto_reset) {
+        xEventGroupSetBits(event->eg, EVENT_BIT);
+        return PJ_SUCCESS;
     }
+
+    xSemaphoreTake(event->lock, portMAX_DELAY);
+    if (event->waiting)
+        event_release_waiters(event, 1);
+    else
+        event->signaled = PJ_TRUE;
     xSemaphoreGive(event->lock);
 
     return PJ_SUCCESS;
@@ -1148,8 +1220,14 @@ PJ_DEF(pj_status_t) pj_event_pulse(pj_event_t *event)
 {
     PJ_ASSERT_RETURN(event, PJ_EINVAL);
 
+    if (!event->auto_reset) {
+        xEventGroupSetBits(event->eg, EVENT_BIT);
+        xEventGroupClearBits(event->eg, EVENT_BIT);
+        return PJ_SUCCESS;
+    }
+
     xSemaphoreTake(event->lock, portMAX_DELAY);
-    event_release_waiters(event, event->auto_reset ? 1 : event->waiting);
+    event_release_waiters(event, 1);
     event->signaled = PJ_FALSE;
     xSemaphoreGive(event->lock);
 
@@ -1159,6 +1237,11 @@ PJ_DEF(pj_status_t) pj_event_pulse(pj_event_t *event)
 PJ_DEF(pj_status_t) pj_event_reset(pj_event_t *event)
 {
     PJ_ASSERT_RETURN(event, PJ_EINVAL);
+
+    if (!event->auto_reset) {
+        xEventGroupClearBits(event->eg, EVENT_BIT);
+        return PJ_SUCCESS;
+    }
 
     xSemaphoreTake(event->lock, portMAX_DELAY);
     event->signaled = PJ_FALSE;
@@ -1171,8 +1254,21 @@ PJ_DEF(pj_status_t) pj_event_destroy(pj_event_t *event)
 {
     PJ_ASSERT_RETURN(event, PJ_EINVAL);
 
-    vSemaphoreDelete(event->wake);
-    vSemaphoreDelete(event->lock);
+    if (!event->auto_reset) {
+        if (event->eg) {
+            vEventGroupDelete(event->eg);
+            event->eg = NULL;
+        }
+    } else {
+        if (event->wake) {
+            vSemaphoreDelete(event->wake);
+            event->wake = NULL;
+        }
+        if (event->lock) {
+            vSemaphoreDelete(event->lock);
+            event->lock = NULL;
+        }
+    }
     return PJ_SUCCESS;
 }
 
@@ -1191,9 +1287,17 @@ PJ_DEF(pj_status_t) pj_barrier_create(pj_pool_t *pool, unsigned trip_count,
     barrier = PJ_POOL_ZALLOC_T(pool, pj_barrier_t);
     PJ_ASSERT_RETURN(barrier, PJ_ENOMEM);
 
+#if configSUPPORT_STATIC_ALLOCATION
+    barrier->lock = xSemaphoreCreateMutexStatic(&barrier->lock_buf);
+    barrier->gate[0] = xSemaphoreCreateCountingStatic(SEM_MAX_COUNT, 0,
+                                                      &barrier->gate_buf[0]);
+    barrier->gate[1] = xSemaphoreCreateCountingStatic(SEM_MAX_COUNT, 0,
+                                                      &barrier->gate_buf[1]);
+#else
     barrier->lock = xSemaphoreCreateMutex();
     barrier->gate[0] = xSemaphoreCreateCounting(SEM_MAX_COUNT, 0);
     barrier->gate[1] = xSemaphoreCreateCounting(SEM_MAX_COUNT, 0);
+#endif
     if (!barrier->lock || !barrier->gate[0] || !barrier->gate[1]) {
         pj_barrier_destroy(barrier);
         return PJ_ENOMEM;

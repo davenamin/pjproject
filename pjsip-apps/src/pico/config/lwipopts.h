@@ -31,6 +31,11 @@
 #define LWIP_SOCKET_SELECT              1
 #define LWIP_SOCKET_POLL                0
 #define LWIP_TIMEVAL_PRIVATE            0
+/* pico_cyw43_arch injects -DLWIP_PROVIDE_ERRNO=1, which makes lwIP write
+ * socket errors into a separate global `int errno` with lwIP-specific numbers
+ * instead of newlib's per-task (*__errno()) read by PJLIB.
+ */
+#undef LWIP_PROVIDE_ERRNO
 #define LWIP_ERRNO_STDINCLUDE           1
 #define LWIP_SO_RCVTIMEO                1
 #define LWIP_SO_SNDTIMEO                1
@@ -87,12 +92,14 @@
                                          / (TCP_MSS))
 #define LWIP_TCP_KEEPALIVE              1
 
-/* The tcpip thread runs above the application's tasks */
+/* The tcpip thread runs above the application's tasks (stack size in bytes) */
 #define TCPIP_THREAD_NAME               "tcpip"
-#define TCPIP_THREAD_STACKSIZE          2048
+#ifndef TCPIP_THREAD_STACKSIZE
+#   define TCPIP_THREAD_STACKSIZE       2048
+#endif
 #define TCPIP_THREAD_PRIO               24
 #define TCPIP_MBOX_SIZE                 16
-#define DEFAULT_THREAD_STACKSIZE        1024
+#define DEFAULT_THREAD_STACKSIZE        2048
 #define DEFAULT_RAW_RECVMBOX_SIZE       8
 #define DEFAULT_UDP_RECVMBOX_SIZE       16
 #define DEFAULT_TCP_RECVMBOX_SIZE       8
@@ -101,7 +108,9 @@
 #define LWIP_TCPIP_CORE_LOCKING_INPUT   1
 
 /* SLIP (emulator network): its RX thread also runs the input path */
-#define SLIPIF_THREAD_STACKSIZE         2048
+#ifndef SLIPIF_THREAD_STACKSIZE
+#   define SLIPIF_THREAD_STACKSIZE      2048
+#endif
 #define SLIPIF_THREAD_PRIO              (TCPIP_THREAD_PRIO - 1)
 
 #define LWIP_STATS                      0
