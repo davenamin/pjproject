@@ -470,6 +470,9 @@ I2S_BCLK, I2S_DIN, SPK_PWM = 10, 13, 15
 # peak in 16-bit samples
 MIC_DBFS, MIC_GAIN_DB = -26, 18
 MIC_PEAK = 32768 * 10 ** ((MIC_DBFS + MIC_GAIN_DB) / 20)
+# Speaker playback volume (percent) applied to the host's 14000-peak 500 Hz tone
+SPK_VOL_PCT = 50
+SPK_PEAK = 14000 * (SPK_VOL_PCT / 100.0)
 
 
 def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
@@ -477,7 +480,8 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
     capture = sim_build / "pwm_capture.raw"
     capture.unlink(missing_ok=True)
     stdout_text, peer = launch_pico_ua(
-        sim_build, f"--audio i2s --mic-gain {MIC_GAIN_DB} --spk-pwm {SPK_PWM}",
+        sim_build,
+        f"--audio i2s --mic-gain {MIC_GAIN_DB} --spk-pwm {SPK_PWM} --spk-vol {SPK_VOL_PCT}",
         sim_args=[f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}",
                   f"--pwm-capture={SPK_PWM},{capture}"],
         verbose=verbose, call_pkts=(25, 25))
@@ -486,6 +490,7 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
     data = capture.read_bytes() if capture.exists() else b""
     pcm = struct.unpack(f"<{len(data) // 2}h", data)
     tone_frames = 0
+    pwm_peak = 0
     for off in range(0, len(pcm) - 159, 160):
         frame = pcm[off:off + 160]
         p_500 = goertzel_power(frame, 500.0)
@@ -493,9 +498,11 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
                    goertzel_power(frame, 2300.0) + 1.0)
         if p_500 > 1e6 and p_500 > p_other * 20.0:
             tone_frames += 1
+            pwm_peak = max(pwm_peak, max(abs(x) for x in frame))
     print(f"  Host peer: rtp_rx={peer.rtp_rx_count}, 1kHz_mic_frames={peer.tone_1khz_good_frames}, "
           f"mic peak {peer.tone_1khz_peak} (expected {MIC_PEAK:.0f})")
-    print(f"  PWM output: {len(pcm)} samples, {tone_frames} frames of 500 Hz from the host")
+    print(f"  PWM output: {len(pcm)} samples, {tone_frames} frames of 500 Hz, "
+          f"peak {pwm_peak} (expected ~{SPK_PEAK:.0f} at --spk-vol {SPK_VOL_PCT})")
     print(f"  Pico call stats: {call_stats}")
 
     assert call_stats.get("calls") == 2, f"Expected 2 completed calls, got {call_stats}"
@@ -505,9 +512,11 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
         f"Mic level {peer.tone_1khz_peak} is not {MIC_DBFS} dBFS + {MIC_GAIN_DB} dB")
     assert tone_frames >= 20, (
         f"PWM output did not carry the host's 500 Hz audio ({tone_frames} frames)")
+    assert abs(pwm_peak - SPK_PEAK) < SPK_PEAK * 0.15, (
+        f"PWM peak {pwm_peak} does not match --spk-vol {SPK_VOL_PCT}% (~{SPK_PEAK:.0f})")
     # rp2040js runs PIO apart from the simulated clock, so the mic's frame
     # rate (and so underrun counts) does not follow real time here.
-    print("  PASS: I2S mic -> RTP and RTP -> PWM speaker verified through PIO/DMA/PWM!")
+    print("  PASS: I2S mic -> RTP and RTP -> PWM speaker (with --spk-vol) verified through PIO/DMA/PWM!")
 
 
 def check_footprint_gate(wifi_build: Path, sim_mem_stats: dict) -> None:

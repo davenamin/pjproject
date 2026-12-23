@@ -71,6 +71,9 @@ struct pico_audio_stream
     pj_uint64_t              rec_ts;
     pj_uint64_t              play_ts;
     pjmedia_pico_audio_stats stats;
+
+    volatile unsigned        output_vol;    /* 0..100% playback volume */
+    volatile unsigned        input_vol;     /* 0..100% capture volume */
 };
 
 static pj_status_t pico_factory_init(pjmedia_aud_dev_factory *f);
@@ -180,7 +183,8 @@ static pj_status_t pico_factory_init(pjmedia_aud_dev_factory *f)
     pf->dev_info.input_count = 1;
     pf->dev_info.output_count = 1;
     pf->dev_info.default_samples_per_sec = 8000;
-    pf->dev_info.caps = 0;
+    pf->dev_info.caps = PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING |
+                        PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING;
 
     PJ_LOG(4, (THIS_FILE, "Pico audio device initialized"));
     return PJ_SUCCESS;
@@ -238,6 +242,24 @@ static pj_status_t pico_factory_default_param(pjmedia_aud_dev_factory *f,
     param->flags = 0;
 
     return PJ_SUCCESS;
+}
+
+static void scale_pcm_vol(pj_int16_t *pcm, unsigned samples, unsigned vol)
+{
+    pj_int32_t gain;
+    unsigned i;
+
+    if (vol >= 100)
+        return;
+    if (vol == 0) {
+        pj_bzero(pcm, samples * sizeof(pj_int16_t));
+        return;
+    }
+
+    /* Fixed-point Q15 scale factor: round(vol / 100 * 32768) */
+    gain = (pj_int32_t)((vol * 32768u + 50u) / 100u);
+    for (i = 0; i < samples; ++i)
+        pcm[i] = (pj_int16_t)(((pj_int32_t)pcm[i] * gain) >> 15);
 }
 
 static int audio_thread_proc(void *arg)
@@ -302,6 +324,9 @@ static int audio_thread_proc(void *arg)
         if ((strm->param.dir & PJMEDIA_DIR_CAPTURE) && strm->rec_cb) {
             pjmedia_frame frame;
 
+            scale_pcm_vol(strm->rx_buf, strm->param.samples_per_frame,
+                          strm->input_vol);
+
             pj_bzero(&frame, sizeof(frame));
             frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
             frame.buf = strm->rx_buf;
@@ -328,6 +353,9 @@ static int audio_thread_proc(void *arg)
             {
                 pj_bzero(strm->tx_buf, strm->frame_bytes);
                 ++strm->stats.tx_underruns;
+            } else {
+                scale_pcm_vol(strm->tx_buf, strm->param.samples_per_frame,
+                              strm->output_vol);
             }
             strm->play_ts += strm->param.samples_per_frame;
             ++strm->stats.frames_played;
@@ -382,6 +410,19 @@ static pj_status_t pico_factory_create_stream(pjmedia_aud_dev_factory *f,
     strm->user_data = user_data;
     strm->hw_ops = g_hw_ops;
     strm->hw_ctx = g_hw_user_data;
+    strm->output_vol = 100;
+    strm->input_vol = 100;
+
+    if (param->flags & PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING) {
+        pico_stream_set_cap(&strm->base,
+                            PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING,
+                            &param->output_vol);
+    }
+    if (param->flags & PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING) {
+        pico_stream_set_cap(&strm->base,
+                            PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING,
+                            &param->input_vol);
+    }
 
     strm->frame_bytes = param->samples_per_frame * param->channel_count *
                         (param->bits_per_sample / 8);
@@ -428,6 +469,18 @@ static pj_status_t pico_stream_get_param(pjmedia_aud_stream *s,
     struct pico_audio_stream *strm = (struct pico_audio_stream*)s;
     PJ_ASSERT_RETURN(strm && param, PJ_EINVAL);
     pj_memcpy(param, &strm->param, sizeof(*param));
+
+    if (pico_stream_get_cap(s, PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING,
+                            &param->output_vol) == PJ_SUCCESS)
+    {
+        param->flags |= PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING;
+    }
+    if (pico_stream_get_cap(s, PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING,
+                            &param->input_vol) == PJ_SUCCESS)
+    {
+        param->flags |= PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING;
+    }
+
     return PJ_SUCCESS;
 }
 
@@ -435,9 +488,21 @@ static pj_status_t pico_stream_get_cap(pjmedia_aud_stream *s,
                                        pjmedia_aud_dev_cap cap,
                                        void *value)
 {
-    PJ_UNUSED_ARG(s);
-    PJ_UNUSED_ARG(cap);
-    PJ_UNUSED_ARG(value);
+    struct pico_audio_stream *strm = (struct pico_audio_stream*)s;
+    PJ_ASSERT_RETURN(strm && value, PJ_EINVAL);
+
+    if (cap == PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING &&
+        (strm->param.dir & PJMEDIA_DIR_PLAYBACK))
+    {
+        *(unsigned*)value = strm->output_vol;
+        return PJ_SUCCESS;
+    }
+    if (cap == PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING &&
+        (strm->param.dir & PJMEDIA_DIR_CAPTURE))
+    {
+        *(unsigned*)value = strm->input_vol;
+        return PJ_SUCCESS;
+    }
     return PJMEDIA_EAUD_INVCAP;
 }
 
@@ -445,9 +510,33 @@ static pj_status_t pico_stream_set_cap(pjmedia_aud_stream *s,
                                        pjmedia_aud_dev_cap cap,
                                        const void *value)
 {
-    PJ_UNUSED_ARG(s);
-    PJ_UNUSED_ARG(cap);
-    PJ_UNUSED_ARG(value);
+    struct pico_audio_stream *strm = (struct pico_audio_stream*)s;
+    unsigned vol;
+
+    PJ_ASSERT_RETURN(strm && value, PJ_EINVAL);
+
+    if (cap == PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING &&
+        (strm->param.dir & PJMEDIA_DIR_PLAYBACK))
+    {
+        vol = *(const unsigned*)value;
+        if (vol > 100)
+            vol = 100;
+        strm->output_vol = vol;
+        strm->param.output_vol = vol;
+        strm->param.flags |= PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING;
+        return PJ_SUCCESS;
+    }
+    if (cap == PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING &&
+        (strm->param.dir & PJMEDIA_DIR_CAPTURE))
+    {
+        vol = *(const unsigned*)value;
+        if (vol > 100)
+            vol = 100;
+        strm->input_vol = vol;
+        strm->param.input_vol = vol;
+        strm->param.flags |= PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING;
+        return PJ_SUCCESS;
+    }
     return PJMEDIA_EAUD_INVCAP;
 }
 

@@ -198,7 +198,9 @@ static pj_status_t i2s_hw_open(void *user_data,
 
     if (channel_count != 1 || samples_per_frame == 0 ||
         samples_per_frame > PICO_I2S_MAX_FRAME_SAMPLES ||
-        (clock_rate != 8000 && clock_rate != 16000))
+        (clock_rate != 8000 && clock_rate != 16000) ||
+        st->cfg.rx_shift > 31 ||
+        (use_pwm && st->cfg.pwm_pin >= (int)NUM_BANK0_GPIOS))
     {
         return PJ_EINVAL;
     }
@@ -347,6 +349,9 @@ on_error:
 static pj_status_t i2s_hw_start(void *user_data)
 {
     pico_i2s_hw_state *st = (pico_i2s_hw_state*)user_data;
+    pj_bool_t use_pwm = (st->cfg.pwm_pin >= 0);
+    unsigned tx_words = use_pwm ? st->samples_per_frame
+                                : st->samples_per_frame * 2u;
 
     if (!st->opened || st->started)
         return PJ_EINVALIDOP;
@@ -359,6 +364,31 @@ static pj_status_t i2s_hw_start(void *user_data)
     st->frame_pending = 0;
     st->tx_submitted = 1;
 
+    /* Reset buffers and re-arm ping-pong DMA chains so stop()->start() works
+     * cleanly on the same open stream (abort_pair() unchains both pairs).
+     */
+    memset(st->rx_buf, 0, sizeof(st->rx_buf));
+    if (use_pwm) {
+        for (unsigned i = 0; i < I2S_WORDS_PER_FRAME; ++i)
+            st->tx_buf[0][i] = st->tx_buf[1][i] = pwm_word(0);
+    } else {
+        memset(st->tx_buf, 0, sizeof(st->tx_buf));
+    }
+    for (int i = 0; i < 2; ++i) {
+        hw_write_masked(&dma_hw->ch[st->tx_ch[i]].al1_ctrl,
+                        (uint)st->tx_ch[i ^ 1] << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB,
+                        DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
+        dma_channel_set_read_addr(st->tx_ch[i], st->tx_buf[i], false);
+        dma_channel_set_trans_count(st->tx_ch[i], tx_words, false);
+
+        hw_write_masked(&dma_hw->ch[st->rx_ch[i]].al1_ctrl,
+                        (uint)st->rx_ch[i ^ 1] << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB,
+                        DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
+        dma_channel_set_write_addr(st->rx_ch[i], st->rx_buf[i], false);
+        dma_channel_set_trans_count(st->rx_ch[i], st->samples_per_frame * 2u,
+                                    false);
+    }
+
     dma_hw->ints1 = (1u << st->tx_ch[0]) | (1u << st->tx_ch[1]) |
                     (1u << st->rx_ch[0]) | (1u << st->rx_ch[1]);
     dma_channel_set_irq1_enabled(st->tx_ch[0], true);
@@ -366,8 +396,11 @@ static pj_status_t i2s_hw_start(void *user_data)
     dma_channel_set_irq1_enabled(st->rx_ch[0], true);
     dma_channel_set_irq1_enabled(st->rx_ch[1], true);
 
+    pio_sm_restart(st->pio, st->sm);
     pio_sm_clear_fifos(st->pio, st->sm);
-    if (st->cfg.pwm_pin >= 0) {
+    pio_sm_exec(st->pio, st->sm,
+                pio_encode_jmp(st->offset + pico_i2s_offset_entry_point));
+    if (use_pwm) {
         pwm_set_gpio_level((uint)st->cfg.pwm_pin, PWM_LEVEL_MID);
         pwm_set_enabled(st->pwm_slice, true);
     }

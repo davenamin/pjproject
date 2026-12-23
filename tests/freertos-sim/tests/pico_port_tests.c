@@ -348,6 +348,163 @@ done:
     return rc;
 }
 
+typedef struct vol_test_state {
+    volatile pj_int32_t max_rec_abs;
+    volatile pj_int32_t max_play_abs;
+    volatile unsigned   rec_frames;
+    volatile unsigned   play_frames;
+} vol_test_state;
+
+static void vol_mock_rx(void *ctx, pj_int16_t *pcm, unsigned samples)
+{
+    unsigned i;
+    PJ_UNUSED_ARG(ctx);
+    for (i = 0; i < samples; ++i)
+        pcm[i] = 20000;
+}
+
+static void vol_mock_tx(void *ctx, const pj_int16_t *pcm, unsigned samples)
+{
+    vol_test_state *st = (vol_test_state*)ctx;
+    pj_int32_t peak = 0;
+    unsigned i;
+    for (i = 0; i < samples; ++i) {
+        pj_int32_t v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (v > peak)
+            peak = v;
+    }
+    st->max_play_abs = peak;
+    ++st->play_frames;
+}
+
+static pj_status_t vol_rec_cb(void *user_data, pjmedia_frame *frame)
+{
+    vol_test_state *st = (vol_test_state*)user_data;
+    const pj_int16_t *pcm = (const pj_int16_t*)frame->buf;
+    unsigned samples = (unsigned)(frame->size / sizeof(pj_int16_t));
+    pj_int32_t peak = 0;
+    unsigned i;
+
+    for (i = 0; i < samples; ++i) {
+        pj_int32_t v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (v > peak)
+            peak = v;
+    }
+    st->max_rec_abs = peak;
+    ++st->rec_frames;
+    return PJ_SUCCESS;
+}
+
+static pj_status_t vol_play_cb(void *user_data, pjmedia_frame *frame)
+{
+    pj_int16_t *pcm = (pj_int16_t*)frame->buf;
+    unsigned samples = (unsigned)(frame->size / sizeof(pj_int16_t));
+    unsigned i;
+
+    PJ_UNUSED_ARG(user_data);
+    for (i = 0; i < samples; ++i)
+        pcm[i] = 16000;
+    frame->type = PJMEDIA_FRAME_TYPE_AUDIO;
+    return PJ_SUCCESS;
+}
+
+static int test_pico_audiodev_volume(pj_caching_pool *cp)
+{
+    pjmedia_aud_dev_info info;
+    pjmedia_aud_param param, got_param;
+    pjmedia_aud_stream *strm = NULL;
+    vol_test_state vst;
+    unsigned vol = 0, got = 0;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&vst, sizeof(vst));
+    status = pjmedia_aud_subsys_init(&cp->factory);
+    if (status != PJ_SUCCESS)
+        return -50;
+
+    status = pjmedia_aud_dev_get_info(0, &info);
+    if (status != PJ_SUCCESS ||
+        !(info.caps & PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING) ||
+        !(info.caps & PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING))
+    {
+        rc = -51;
+        goto done;
+    }
+
+    pjmedia_pico_audio_set_mock_io(vol_mock_rx, vol_mock_tx, &vst);
+
+    status = pjmedia_aud_dev_default_param(0, &param);
+    if (status != PJ_SUCCESS) { rc = -52; goto done; }
+
+    param.flags |= PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING |
+                   PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING;
+    param.output_vol = 50;
+    param.input_vol = 25;
+
+    status = pjmedia_aud_stream_create(&param, vol_rec_cb, vol_play_cb,
+                                       &vst, &strm);
+    if (status != PJ_SUCCESS) { rc = -53; goto done; }
+
+    status = pjmedia_aud_stream_get_param(strm, &got_param);
+    if (status != PJ_SUCCESS || got_param.output_vol != 50 ||
+        got_param.input_vol != 25)
+    {
+        rc = -54;
+        goto done;
+    }
+
+    status = pjmedia_aud_stream_start(strm);
+    if (status != PJ_SUCCESS) { rc = -55; goto done; }
+
+    pj_thread_sleep(100);
+    /* Expect ~50% of 16000 (=8000) on playback and ~25% of 20000 (=5000) on capture */
+    if (vst.play_frames < 2 || vst.rec_frames < 2 ||
+        vst.max_play_abs < 7900 || vst.max_play_abs > 8100 ||
+        vst.max_rec_abs < 4900 || vst.max_rec_abs > 5100)
+    {
+        PJ_LOG(1, (THIS_FILE, "Unexpected scaled levels: play=%d rec=%d",
+                   vst.max_play_abs, vst.max_rec_abs));
+        rc = -56;
+        goto done;
+    }
+
+    /* Live mute (0%) + clamping (>100 -> 100) */
+    vol = 0;
+    status = pjmedia_aud_stream_set_cap(
+        strm, PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING, &vol);
+    if (status != PJ_SUCCESS) { rc = -57; goto done; }
+
+    vol = 150;
+    status = pjmedia_aud_stream_set_cap(
+        strm, PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING, &vol);
+    if (status != PJ_SUCCESS) { rc = -58; goto done; }
+
+    pjmedia_aud_stream_get_cap(strm, PJMEDIA_AUD_DEV_CAP_INPUT_VOLUME_SETTING,
+                               &got);
+    if (got != 100) { rc = -59; goto done; }
+
+    pj_thread_sleep(100);
+    if (vst.max_play_abs != 0 || vst.max_rec_abs != 20000) {
+        PJ_LOG(1, (THIS_FILE, "Unexpected muted/full levels: play=%d rec=%d",
+                   vst.max_play_abs, vst.max_rec_abs));
+        rc = -60;
+        goto done;
+    }
+
+done:
+    if (strm) {
+        pjmedia_aud_stream_stop(strm);
+        pjmedia_aud_stream_destroy(strm);
+    }
+    pjmedia_pico_audio_set_mock_io(NULL, NULL, NULL);
+    pjmedia_aud_subsys_shutdown();
+
+    if (rc == 0)
+        PJ_LOG(3, (THIS_FILE, "[PASS] test_pico_audiodev_volume"));
+    return rc;
+}
+
 int app_main(int argc, char *argv[])
 {
     pj_caching_pool cp;
@@ -370,6 +527,7 @@ int app_main(int argc, char *argv[])
     if (rc == 0) rc = test_tls_reuse();
     if (rc == 0) rc = test_manual_reset_event(pool);
     if (rc == 0) rc = test_pico_audiodev_rtp_loopback(&cp);
+    if (rc == 0) rc = test_pico_audiodev_volume(&cp);
 
     pj_pool_release(pool);
     pj_caching_pool_destroy(&cp);

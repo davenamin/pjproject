@@ -36,13 +36,15 @@
  * Usage:
  *   pico_ua [-p PORT] [-r SERVER[:PORT]] [-u USER] [-w PASS]
  *           [-c TARGET_URI] [--audio i2s|mock-tone|loopback]
- *           [--mic-gain DB] [--mic-right] [--spk-pwm GPIO]
+ *           [--mic-gain DB] [--mic-right] [--spk-pwm GPIO] [--spk-vol PCT]
  *           [--calls N] [--timeout SEC]
  *
  * With --audio i2s, --mic-gain (0 to 48 dB, in 6 dB steps, default 18)
  * amplifies the I2S mic, which suits MEMS mics such as the INMP441 (use 0
  * for a codec's line input), --mic-right takes it from the right slot, and
  * --spk-pwm drives the speaker with PWM on GPIO instead of I2S DOUT.
+ * --spk-vol (0 to 100%, default 100) scales speaker playback via
+ * PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING.
  */
 #include <pjlib.h>
 #include <pjlib-util.h>
@@ -98,6 +100,7 @@ static struct {
     const char          *call_target;
     enum audio_mode      aud_mode;
     pico_i2s_config      i2s_cfg;
+    unsigned             spk_vol;
     unsigned             max_calls;
     unsigned             timeout_sec;
 
@@ -291,6 +294,16 @@ static void call_on_media_update(pjsip_inv_session *inv, pj_status_t status)
         PJ_PERROR(1, (THIS_FILE, status, "pjmedia_snd_port_create failed"));
         stop_call_media();
         return;
+    }
+
+    if (g.spk_vol < 100) {
+        status = pjmedia_aud_stream_set_cap(
+            pjmedia_snd_port_get_snd_stream(g.snd_port),
+            PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING,
+            &g.spk_vol);
+        if (status != PJ_SUCCESS) {
+            PJ_PERROR(2, (THIS_FILE, status, "set speaker volume failed"));
+        }
     }
 
     status = pjmedia_snd_port_connect(g.snd_port, stream_port);
@@ -500,6 +513,7 @@ static void parse_args(int argc, char *argv[])
     int i;
     pico_i2s_config_default(&g.i2s_cfg);
     set_mic_gain(MIC_GAIN_DB);
+    g.spk_vol = 100;
     g.sip_port = 5060;
     g.user = "pico";
     g.pass = "";
@@ -537,6 +551,11 @@ static void parse_args(int argc, char *argv[])
             g.i2s_cfg.rx_right = PJ_TRUE;
         } else if (strcmp(argv[i], "--spk-pwm") == 0 && i + 1 < argc) {
             g.i2s_cfg.pwm_pin = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--spk-vol") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 0) v = 0;
+            else if (v > 100) v = 100;
+            g.spk_vol = (unsigned)v;
         }
     }
 }
