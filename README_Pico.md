@@ -133,8 +133,9 @@ python3 tests/pico-sim/test_pico_voip.py \
 This verifies:
 1. **`netcheck`**: SLIP networking + `pj_gethostip() == 10.0.2.15` + 3/3 UDP echo.
 2. **`pico_ua`**: SIP `REGISTER` with 401 MD5 Digest challenge + 2 consecutive `INVITE -> 180 -> 200 -> ACK -> RTP -> BYE` calls with bidirectional G.711 PCMU waveform verification (Goertzel 1 kHz check on Pico→host RTP, energy check on host→Pico 500 Hz audio consumed by `pico_dev.c`), 0 audio underruns/overruns, and zero memory leaks.
-3. **`pico_ua` hardware audio path**: the same calls with `--audio i2s --spk-pwm 15`, so the real PIO program, DMA chains and DMA-timer-paced PWM run in the emulator. The harness acts as an INMP441-style I2S mic sending a −26 dBFS 1 kHz tone, in step with the BCLK/LRCLK the firmware drives, and captures the PWM levels: the tone must reach the host at the level `--mic-gain` sets, and the host's 500 Hz must come out of the PWM.
-4. **Footprint Gate**: Enforces `wifi/pico_ua.elf` Flash ≤ 1,500 KB and combined `wifi/pico_ua.elf` static RAM + `sim` runtime active-call heap peak + 8 KB boot stacks ≤ 244 KB (current figures in the table above).
+3. **`pico_ua` with an I2S mic and I2S amp**: the same calls with `--audio i2s`, so the real PIO program and DMA chains run in the emulator. The harness acts as an INMP441-style I2S mic sending a −26 dBFS 1 kHz tone, in step with the BCLK/LRCLK the firmware drives, and as a MAX98357A-style amp decoding DOUT: the tone must reach the host at the level `--mic-gain` sets, and the host's 500 Hz must reach the amp unchanged in both channels.
+4. **`pico_ua` with an I2S mic and PWM speaker**: the same with `--spk-pwm 15`, capturing the DMA-timer-paced PWM levels.
+5. **Footprint Gate**: Enforces `wifi/pico_ua.elf` Flash ≤ 1,500 KB and combined `wifi/pico_ua.elf` static RAM + `sim` runtime active-call heap peak + 8 KB boot stacks ≤ 244 KB (current figures in the table above).
 
 ## Physical Hardware Bring-Up Checklist
 

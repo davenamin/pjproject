@@ -13,10 +13,12 @@ Verifies:
          Pico's pico_dev.c verified on host; 500 Hz tone from host verified
          consumed by Pico's pico_dev.c)
        - Zero-leak / stack high-water-mark assertions
-  3. pico_ua's hardware audio path (--audio i2s --spk-pwm) with an emulated
-     I2S mic sending 1 kHz and the PWM speaker output captured: the mic tone
-     must reach the host, and the host's 500 Hz must reach the PWM output.
-  4. Exact Flash (2 MB) and SRAM (264 KB) budget gate combining the real
+  3, 4. pico_ua's hardware audio path (--audio i2s), with an emulated I2S
+     mic sending 1 kHz and the speaker output captured from an emulated I2S
+     amp (3) or from PWM (--spk-pwm, 4): the mic tone must reach the host
+     at the level --mic-gain sets, and the host's 500 Hz must reach the
+     speaker output.
+  5. Exact Flash (2 MB) and SRAM (264 KB) budget gate combining the real
      PICO_NET=wifi ELF (including CYW43 Wi-Fi + PIO I2S + 5 KB DMA buffers)
      with runtime peak heap measured on PICO_NET=sim.
 """
@@ -464,28 +466,41 @@ def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
     return mem_stats
 
 
-# GPIOs of the hardware audio test: pico_i2s_hw.h's I2S defaults, PWM on GP15
-I2S_BCLK, I2S_DIN, SPK_PWM = 10, 13, 15
+# GPIOs of the hardware audio tests: pico_i2s_hw.h's I2S defaults, PWM on GP15
+I2S_BCLK, I2S_DOUT, I2S_DIN, SPK_PWM = 10, 12, 13, 15
 # The emulated mic's tone and the gain applied to it, and so the expected
 # peak in 16-bit samples
 MIC_DBFS, MIC_GAIN_DB = -26, 18
 MIC_PEAK = 32768 * 10 ** ((MIC_DBFS + MIC_GAIN_DB) / 20)
 
 
-def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
-    print("\n=== [Test 3] pico_ua I2S mic + PWM speaker (PIO, DMA, PWM emulated) ===")
-    capture = sim_build / "pwm_capture.raw"
+def run_pico_ua_hw_audio_test(sim_build: Path, speaker: str, number: int,
+                              verbose: bool = False) -> None:
+    """pico_ua's calls through the I2S mic and the I2S amp or PWM speaker."""
+    title = "I2S amp" if speaker == "i2s" else "PWM"
+    print(f"\n=== [Test {number}] pico_ua I2S mic + {title} speaker "
+          f"(PIO, DMA{', PWM' if speaker == 'pwm' else ''} emulated) ===")
+    capture = sim_build / f"{speaker}_capture.raw"
     capture.unlink(missing_ok=True)
-    stdout_text, peer = launch_pico_ua(
-        sim_build, f"--audio i2s --mic-gain {MIC_GAIN_DB} --spk-pwm {SPK_PWM}",
-        sim_args=[f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}",
-                  f"--pwm-capture={SPK_PWM},{capture}"],
-        verbose=verbose, call_pkts=(25, 25))
+    pico_args = f"--audio i2s --mic-gain {MIC_GAIN_DB}"
+    sim_args = [f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}"]
+    if speaker == "pwm":
+        pico_args += f" --spk-pwm {SPK_PWM}"
+        sim_args.append(f"--pwm-capture={SPK_PWM},{capture}")
+    else:
+        sim_args.append(f"--i2s-dac={I2S_BCLK},{I2S_DOUT},{capture}")
+    stdout_text, peer = launch_pico_ua(sim_build, pico_args, sim_args=sim_args,
+                                       verbose=verbose, call_pkts=(25, 25))
 
     call_stats = parse_kv_line(stdout_text, "PICO-CALL-STATS:")
     data = capture.read_bytes() if capture.exists() else b""
     pcm = struct.unpack(f"<{len(data) // 2}h", data)
+    mismatches = 0
+    if speaker == "i2s":
+        mismatches = sum(1 for l, r in zip(pcm[0::2], pcm[1::2]) if l != r)
+        pcm = pcm[0::2]
     tone_frames = 0
+    tone_peak = 0
     for off in range(0, len(pcm) - 159, 160):
         frame = pcm[off:off + 160]
         p_500 = goertzel_power(frame, 500.0)
@@ -493,9 +508,13 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
                    goertzel_power(frame, 2300.0) + 1.0)
         if p_500 > 1e6 and p_500 > p_other * 20.0:
             tone_frames += 1
+            tone_peak = max(tone_peak, max(abs(x) for x in frame))
+    sent_peak = max(abs(ulaw_decode_sample(b)) for b in peer.tx_ulaw_frame)
     print(f"  Host peer: rtp_rx={peer.rtp_rx_count}, 1kHz_mic_frames={peer.tone_1khz_good_frames}, "
           f"mic peak {peer.tone_1khz_peak} (expected {MIC_PEAK:.0f})")
-    print(f"  PWM output: {len(pcm)} samples, {tone_frames} frames of 500 Hz from the host")
+    print(f"  {title} output: {len(pcm)} samples, {tone_frames} frames of 500 Hz from the host, "
+          f"peak {tone_peak} (sent {sent_peak})"
+          + (f", {mismatches} left/right mismatches" if speaker == "i2s" else ""))
     print(f"  Pico call stats: {call_stats}")
 
     assert call_stats.get("calls") == 2, f"Expected 2 completed calls, got {call_stats}"
@@ -504,14 +523,18 @@ def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
     assert abs(peer.tone_1khz_peak - MIC_PEAK) < MIC_PEAK * 0.1, (
         f"Mic level {peer.tone_1khz_peak} is not {MIC_DBFS} dBFS + {MIC_GAIN_DB} dB")
     assert tone_frames >= 20, (
-        f"PWM output did not carry the host's 500 Hz audio ({tone_frames} frames)")
-    # rp2040js runs PIO apart from the simulated clock, so the mic's frame
-    # rate (and so underrun counts) does not follow real time here.
-    print("  PASS: I2S mic -> RTP and RTP -> PWM speaker verified through PIO/DMA/PWM!")
+        f"{title} output did not carry the host's 500 Hz audio ({tone_frames} frames)")
+    assert call_stats.get("aud_udr", 0) == 0, f"Unexpected audio underruns: {call_stats}"
+    assert call_stats.get("aud_ovr", 0) == 0, f"Unexpected audio overruns: {call_stats}"
+    if speaker == "i2s":
+        assert mismatches == 0, f"I2S left and right differ in {mismatches} frames"
+        assert abs(tone_peak - sent_peak) <= sent_peak * 0.05, (
+            f"I2S output level {tone_peak} is not the host's {sent_peak}")
+    print(f"  PASS: I2S mic -> RTP and RTP -> {title} speaker verified!")
 
 
 def check_footprint_gate(wifi_build: Path, sim_mem_stats: dict) -> None:
-    print("\n=== [Test 4] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/pico_ua.elf) ===")
+    print("\n=== [Test 5] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/pico_ua.elf) ===")
     elf = wifi_build / "pico_ua.elf"
     secs = elf_sections(elf)
 
@@ -569,7 +592,8 @@ def main():
 
     run_netcheck_test(args.sim_build)
     mem_stats = run_pico_ua_test(args.sim_build, verbose=args.verbose)
-    run_pico_ua_hw_audio_test(args.sim_build, verbose=args.verbose)
+    run_pico_ua_hw_audio_test(args.sim_build, "i2s", 3, verbose=args.verbose)
+    run_pico_ua_hw_audio_test(args.sim_build, "pwm", 4, verbose=args.verbose)
     check_footprint_gate(args.wifi_build, mem_stats)
     print("\nALL PICO W AUTONOMOUS CHECKS PASSED!")
 

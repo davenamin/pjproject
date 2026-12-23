@@ -4,6 +4,10 @@
  * I2sMic: a 24-bit Philips I2S MEMS mic (like the INMP441) sending a sine
  * tone, in step with the BCLK and LRCLK that the firmware's PIO drives.
  *
+ * I2sDac: an I2S amplifier or DAC (like the MAX98357A) taking the samples
+ * the firmware sends, saved as interleaved left/right 16-bit PCM (the top
+ * 16 bits of each 32-bit slot).
+ *
  * PwmCapture: the PWM speaker output, as 16-bit PCM, one sample for each
  * level the firmware writes to the PWM slice.
  */
@@ -11,6 +15,8 @@ import { writeFileSync } from 'fs';
 
 const PIN_LOW = 0;
 const PIN_HIGH = 1;
+/* A gap in BCLK this long means the clocks were stopped */
+const BCLK_STOPPED_NANOS = 50_000;
 
 /* "BCLK,DIN[,HZ[,DBFS[,right]]]", e.g. "10,13,1000,-26" */
 export function parseI2sMic(spec) {
@@ -62,6 +68,69 @@ export class I2sMic {
   nextWord() {
     const s = Math.round(this.amplitude * Math.sin(this.step * this.samples++));
     return (s << 8) >>> 0;
+  }
+}
+
+/* "BCLK,DOUT,FILE" */
+export function parseI2sDac(spec) {
+  const [bclk, dout, file] = spec.split(',');
+  return { bclk: parseInt(bclk, 10), dout: parseInt(dout, 10), file };
+}
+
+export class I2sDac {
+  constructor(mcu, { bclk, dout, file }) {
+    this.clock = mcu.clock;
+    this.lastEdge = 0;
+    this.dout = mcu.gpio[dout];
+    this.lrclk = mcu.gpio[bclk + 1];
+    this.file = file;
+    this.samples = [];
+    this.ws = null;
+    this.word = 0;
+    this.bits = 0;
+    this.left = null;
+    mcu.gpio[bclk].addListener((value, old) => {
+      if (old === PIN_LOW && value === PIN_HIGH) this.rising();
+    });
+  }
+
+  /* Data is read on BCLK rising edges. LRCLK changes during the LSB of a
+   * word, so the bit read when it has changed ends the previous slot's
+   * word. As real amps do, start afresh when BCLK has stopped.
+   */
+  rising() {
+    const now = this.clock.nanos;
+    if (now - this.lastEdge > BCLK_STOPPED_NANOS) {
+      this.ws = null;
+      this.left = null;
+      this.word = 0;
+      this.bits = 0;
+    }
+    this.lastEdge = now;
+    const ws = this.lrclk.value === PIN_HIGH;
+    const bit = this.dout.value === PIN_HIGH ? 1 : 0;
+    this.word = ((this.word << 1) | bit) >>> 0;
+    this.bits++;
+    if (ws === this.ws) return;
+    if (this.bits === 32) {
+      const sample = (this.word | 0) >> 16;
+      if (!this.ws) {
+        this.left = sample;
+      } else if (this.left !== null) {
+        this.samples.push(this.left, sample);
+        this.left = null;
+      }
+    }
+    this.ws = ws;
+    this.word = 0;
+    this.bits = 0;
+  }
+
+  save() {
+    const buf = Buffer.alloc(this.samples.length * 2);
+    this.samples.forEach((s, i) => buf.writeInt16LE(s, i * 2));
+    writeFileSync(this.file, buf);
+    return this.samples.length / 2;
   }
 }
 
