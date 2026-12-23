@@ -3,7 +3,7 @@
 # on Linux using FreeRTOS-Posix + lwIP (same port code as Raspberry Pi Pico W).
 set -euo pipefail
 
-BUILD_DIR="${1:-/home/antigravity/pico-builds/freertos-sim}"
+BUILD_DIR="${1:-build-freertos-sim}"
 
 echo "=== [1/5] pico_port_tests (IP discovery, TLS gen-counter, manual-reset event, pico_dev RTP audio loopback) ==="
 "$BUILD_DIR/pico_port_tests"

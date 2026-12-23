@@ -1146,7 +1146,7 @@ static int dns_destroy_pending_test(void)
 ////////////////////////////////////////////////////////////////////////////
 /* Changing the nameservers while a query is pending */
 
-#define IP_ADDR4    0x04040404
+#define TEST_IP_ADDR4    0x04040404
 
 static volatile pj_bool_t set_ns_cb_called;
 static pj_status_t set_ns_cb_status;
@@ -1197,7 +1197,7 @@ static int dns_set_ns_during_query_test(void)
     r->ans[0].type = PJ_DNS_TYPE_A;
     r->ans[0].dnsclass = 1;
     r->ans[0].name = name;
-    r->ans[0].rdata.a.ip_addr.s_addr = IP_ADDR4;
+    r->ans[0].rdata.a.ip_addr.s_addr = TEST_IP_ADDR4;
 
     PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, timer_heap, ioqueue,
                                            &res),
@@ -1231,7 +1231,7 @@ static int dns_set_ns_during_query_test(void)
 
     PJ_TEST_TRUE(set_ns_cb_called, NULL, return -825);
     PJ_TEST_SUCCESS(set_ns_cb_status, NULL, return -830);
-    PJ_TEST_EQ(set_ns_cb_addr, IP_ADDR4, NULL, return -835);
+    PJ_TEST_EQ(set_ns_cb_addr, TEST_IP_ADDR4, NULL, return -835);
     PJ_TEST_EQ(g_server[0].pkt_count, 1, NULL, return -840);
     PJ_TEST_GTE(g_server[1].pkt_count, 1, NULL, return -845);
 
@@ -6068,7 +6068,7 @@ static void action4_hold(const pj_dns_parsed_packet *pkt,
     res->ans->type = PJ_DNS_TYPE_A;
     res->ans->dnsclass = 1;
     res->ans->ttl = 60;
-    res->ans->rdata.a.ip_addr.s_addr = IP_ADDR4;
+    res->ans->rdata.a.ip_addr.s_addr = TEST_IP_ADDR4;
 
     *p_res = res;
 }
