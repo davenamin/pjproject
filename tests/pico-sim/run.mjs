@@ -7,7 +7,8 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { parseArgs } from 'util';
 import { NetSim, parseForward } from './netsim.mjs';
-import { I2sMic, PwmCapture, parseI2sMic, parsePwmCapture } from './audio-hw.mjs';
+import { I2sDac, I2sMic, PwmCapture, parseI2sDac, parseI2sMic, parsePwmCapture }
+  from './audio-hw.mjs';
 import { UartLink } from './uart-link.mjs';
 
 const EXIT_MARKER = 'PICO-APP-EXIT:';
@@ -25,6 +26,7 @@ const { values: opt } = parseArgs({
     'udp-fwd': { type: 'string', multiple: true, default: [] },
     'host-addr': { type: 'string', default: '127.0.0.1' },
     'i2s-mic': { type: 'string' },
+    'i2s-dac': { type: 'string' },
     'pwm-capture': { type: 'string' },
     quiet: { type: 'boolean', default: false },
     verbose: { type: 'boolean', default: false },
@@ -40,6 +42,8 @@ if (!opt.image) {
     [--host-addr ADDR]     host address of 10.0.2.2 (default 127.0.0.1)
     [--i2s-mic BCLK,DIN[,HZ[,DBFS[,right]]]]
                            I2S mic sending a tone (default 1000 Hz, -26 dBFS)
+    [--i2s-dac BCLK,DOUT,FILE]
+                           save what an I2S amp receives as 16-bit stereo PCM
     [--pwm-capture GPIO,FILE]
                            save the PWM levels on GPIO as 16-bit PCM
     [--quiet]              don't echo the console
@@ -114,8 +118,14 @@ mcu.dma.getTimer = function (treq) {
  */
 const PIO_STEP_NANOS = 16_000;
 const PIO_IDLE_NANOS = 1_000_000;
-for (const pio of mcu.pio) pio.run = () => {};
 let pioLastNanos = 0;
+/* rp2040js calls run() when a state machine starts: begin stepping now */
+for (const pio of mcu.pio) {
+  pio.run = () => {
+    pioLastNanos = mcu.clock.nanos;
+    pioAlarm.schedule(PIO_STEP_NANOS);
+  };
+}
 const pioAlarm = mcu.clock.createAlarm(() => {
   const now = mcu.clock.nanos;
   const elapsed = ((now - pioLastNanos) * mcu.clkSys) / 1e9;
@@ -146,6 +156,29 @@ const pioAlarm = mcu.clock.createAlarm(() => {
   pioAlarm.schedule(active ? PIO_STEP_NANOS : PIO_IDLE_NANOS);
 });
 pioAlarm.schedule(PIO_IDLE_NANOS);
+
+/*
+ * Changing a state machine's FJOIN bits clears its FIFOs, which is how the
+ * SDK's pio_sm_clear_fifos() works; rp2040js keeps their contents.
+ */
+const SM_SHIFTCTRL = 0x0d0 - 0x0c8;
+const SHIFTCTRL_FJOIN = 0xc0000000;
+for (const pio of mcu.pio) {
+  for (const m of pio.machines) {
+    const write = m.writeUint32.bind(m);
+    m.writeUint32 = (offset, value) => {
+      const joinChanged = offset === SM_SHIFTCTRL &&
+                          ((m.shiftCtrl ^ value) & SHIFTCTRL_FJOIN) !== 0;
+      write(offset, value);
+      if (joinChanged) {
+        m.txFIFO.reset();
+        m.rxFIFO.reset();
+        m.updateDMATx();
+        m.updateDMARx();
+      }
+    };
+  }
+}
 mcu.loadBootrom(loadBootrom());
 loadImage(mcu.flash, opt.image);
 mcu.core.PC = FLASH_START;
@@ -155,6 +188,8 @@ let finished = false;
 const started = Date.now();
 
 if (opt['i2s-mic']) new I2sMic(mcu, parseI2sMic(opt['i2s-mic']));
+const i2sDac = opt['i2s-dac'] ? new I2sDac(mcu, parseI2sDac(opt['i2s-dac'])) :
+               null;
 const pwmCapture = opt['pwm-capture'] ?
                    new PwmCapture(mcu, parsePwmCapture(opt['pwm-capture'])) :
                    null;
@@ -167,6 +202,10 @@ function finish(code, reason) {
   const wallSec = ((Date.now() - started) / 1000).toFixed(2);
   console.error(`\n[pico-sim] ${reason} (simulated ${simSec}s, ` +
                 `wall ${wallSec}s)`);
+  if (i2sDac) {
+    console.error(`[pico-sim] I2S DAC: ${i2sDac.save()} frames to ` +
+                  i2sDac.file);
+  }
   if (pwmCapture) {
     console.error(`[pico-sim] PWM: ${pwmCapture.save()} samples to ` +
                   pwmCapture.file);
