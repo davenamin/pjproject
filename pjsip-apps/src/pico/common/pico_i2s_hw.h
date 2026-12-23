@@ -33,16 +33,32 @@
 #ifndef PICO_I2S_MAX_FRAME_SAMPLES
 #   define PICO_I2S_MAX_FRAME_SAMPLES 160 /* 20 ms at 8 kHz */
 #endif
+/* 32-bit mic slot to 16-bit sample: 16 is unity gain */
+#ifndef PICO_I2S_RX_SHIFT
+#   define PICO_I2S_RX_SHIFT        16
+#endif
+/* PWM speaker output: 10-bit levels, 122 kHz carrier at 125 MHz */
+#ifndef PICO_PWM_WRAP
+#   define PICO_PWM_WRAP            1023
+#endif
 
 typedef struct pico_i2s_config
 {
-    unsigned pin_bclk;      /* LRCLK = pin_bclk + 1 */
-    unsigned pin_dout;
-    unsigned pin_din;
+    unsigned  pin_bclk;     /* LRCLK = pin_bclk + 1 */
+    unsigned  pin_dout;
+    unsigned  pin_din;
+    unsigned  rx_shift;     /* Mic slot >> rx_shift, saturated: each step
+                             * below 16 adds 6 dB of gain */
+    pj_bool_t rx_right;     /* Mic sends in the right slot (L/R pin high) */
+    int       pwm_pin;      /* Speaker on PWM at this GPIO instead of I2S
+                             * DOUT, or -1 */
 } pico_i2s_config;
 
+/* Fill cfg with the defaults: pins below, unity gain, left slot, I2S out */
+void pico_i2s_config_default(pico_i2s_config *cfg);
+
 /* Register RP2040 PIO I2S + DMA backend with pjmedia-audiodev (pico_dev.c).
- * Pass NULL for default pinout (GP10=BCLK, GP11=LRCLK, GP12=DOUT, GP13=DIN).
+ * Pass NULL for the defaults (GP10=BCLK, GP11=LRCLK, GP12=DOUT, GP13=DIN).
  */
 void pico_i2s_hw_register(const pico_i2s_config *cfg);
 

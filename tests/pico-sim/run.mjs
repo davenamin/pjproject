@@ -7,6 +7,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { parseArgs } from 'util';
 import { NetSim, parseForward } from './netsim.mjs';
+import { I2sMic, PwmCapture, parseI2sMic, parsePwmCapture } from './audio-hw.mjs';
 import { UartLink } from './uart-link.mjs';
 
 const EXIT_MARKER = 'PICO-APP-EXIT:';
@@ -23,6 +24,8 @@ const { values: opt } = parseArgs({
     net: { type: 'boolean', default: false },
     'udp-fwd': { type: 'string', multiple: true, default: [] },
     'host-addr': { type: 'string', default: '127.0.0.1' },
+    'i2s-mic': { type: 'string' },
+    'pwm-capture': { type: 'string' },
     quiet: { type: 'boolean', default: false },
     verbose: { type: 'boolean', default: false },
   },
@@ -35,6 +38,10 @@ if (!opt.image) {
     [--net]                network over SLIP on UART1
     [--udp-fwd HOSTPORT[:PICOPORT]]...
     [--host-addr ADDR]     host address of 10.0.2.2 (default 127.0.0.1)
+    [--i2s-mic BCLK,DIN[,HZ[,DBFS[,right]]]]
+                           I2S mic sending a tone (default 1000 Hz, -26 dBFS)
+    [--pwm-capture GPIO,FILE]
+                           save the PWM levels on GPIO as 16-bit PCM
     [--quiet]              don't echo the console
     [--verbose]            log the emulator's warnings`);
   process.exit(2);
@@ -87,6 +94,58 @@ mcu.sio.readUint32 = (offset) =>
 mcu.sio.writeUint32 = (offset, value) => {
   if (offset !== SIO_FIFO_WR && offset !== SIO_FIFO_ST) sioWrite(offset, value);
 };
+/*
+ * rp2040js 1.4.4 inverts the DMA pacing timers' X/Y fraction, so a paced
+ * channel runs unthrottled (and it misreads TIMER3's X). The period of a
+ * timer is Y / X cycles of clk_sys.
+ */
+const TREQ_TIMER0 = 59;
+mcu.dma.getTimer = function (treq) {
+  const reg = [this.timer0, this.timer1, this.timer2, this.timer3][
+    treq - TREQ_TIMER0];
+  const x = reg >>> 16, y = reg & 0xffff;
+  return reg !== undefined && x && y ? ((y / x) * 1e6) / this.rp2040.clkSys : 0;
+};
+/*
+ * rp2040js steps PIO from its own timer, unrelated to simulated time, so a
+ * PIO program runs far slower than it should next to the CPU. Clock each
+ * state machine from simulated time instead, by its clock divider and the
+ * cycles (delays included) that rp2040js counts.
+ */
+const PIO_STEP_NANOS = 16_000;
+const PIO_IDLE_NANOS = 1_000_000;
+for (const pio of mcu.pio) pio.run = () => {};
+let pioLastNanos = 0;
+const pioAlarm = mcu.clock.createAlarm(() => {
+  const now = mcu.clock.nanos;
+  const elapsed = ((now - pioLastNanos) * mcu.clkSys) / 1e9;
+  let active = false;
+  pioLastNanos = now;
+  for (const pio of mcu.pio) {
+    for (const m of pio.machines) {
+      if (!m.enabled) {
+        m.budget = 0;
+        continue;
+      }
+      active = true;
+      const div = (m.clockDivInt || 65536) + m.clockDivFrac / 256;
+      m.budget = (m.budget ?? 0) + elapsed / div;
+      while (m.budget >= 1) {
+        const before = m.cycles;
+        m.step();
+        pio.checkChangedPins();
+        const used = m.cycles - before;
+        if (used <= 0) {
+          m.budget = 0;   /* stalled for the rest of this period */
+          break;
+        }
+        m.budget -= used;
+      }
+    }
+  }
+  pioAlarm.schedule(active ? PIO_STEP_NANOS : PIO_IDLE_NANOS);
+});
+pioAlarm.schedule(PIO_IDLE_NANOS);
 mcu.loadBootrom(loadBootrom());
 loadImage(mcu.flash, opt.image);
 mcu.core.PC = FLASH_START;
@@ -94,6 +153,11 @@ mcu.core.PC = FLASH_START;
 let netsim = null;
 let finished = false;
 const started = Date.now();
+
+if (opt['i2s-mic']) new I2sMic(mcu, parseI2sMic(opt['i2s-mic']));
+const pwmCapture = opt['pwm-capture'] ?
+                   new PwmCapture(mcu, parsePwmCapture(opt['pwm-capture'])) :
+                   null;
 
 function finish(code, reason) {
   if (finished) return;
@@ -103,6 +167,10 @@ function finish(code, reason) {
   const wallSec = ((Date.now() - started) / 1000).toFixed(2);
   console.error(`\n[pico-sim] ${reason} (simulated ${simSec}s, ` +
                 `wall ${wallSec}s)`);
+  if (pwmCapture) {
+    console.error(`[pico-sim] PWM: ${pwmCapture.save()} samples to ` +
+                  pwmCapture.file);
+  }
   /* Let the network send what the firmware sent last */
   setTimeout(() => {
     netsim?.close();
@@ -163,5 +231,10 @@ process.on('uncaughtException', (e) => {
             stackCodeAddresses(r[13]).map(hex).join(' '));
 });
 
-setTimeout(() => finish(124, 'timeout'), parseFloat(opt.timeout) * 1000);
+setTimeout(() => {
+  const r = mcu.core.registers;
+  finish(124, `timeout at pc=${hex(mcu.core.PC)} lr=${hex(r[14])} ` +
+              `sp=${hex(r[13])}\n[pico-sim] stack: ` +
+              stackCodeAddresses(r[13]).map(hex).join(' '));
+}, parseFloat(opt.timeout) * 1000);
 sim.execute();
