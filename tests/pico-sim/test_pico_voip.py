@@ -13,13 +13,17 @@ Verifies:
          Pico's pico_dev.c verified on host; 500 Hz tone from host verified
          consumed by Pico's pico_dev.c)
        - Zero-leak / stack high-water-mark assertions
-  3. Exact Flash (2 MB) and SRAM (264 KB) budget gate combining the real
+  3. pico_ua's hardware audio path (--audio i2s --spk-pwm) with an emulated
+     I2S mic sending 1 kHz and the PWM speaker output captured: the mic tone
+     must reach the host, and the host's 500 Hz must reach the PWM output.
+  4. Exact Flash (2 MB) and SRAM (264 KB) budget gate combining the real
      PICO_NET=wifi ELF (including CYW43 Wi-Fi + PIO I2S + 5 KB DMA buffers)
      with runtime peak heap measured on PICO_NET=sim.
 """
 import argparse
 import hashlib
 import math
+import os
 import re
 import socket
 import struct
@@ -131,8 +135,10 @@ def run_netcheck_test(sim_build: Path) -> None:
 class SipRtpPeer:
     """Clock-agnostic SIP Registrar (Digest auth) + UAC + G.711 RTP peer."""
 
-    def __init__(self, sip_port: int, rtp_port: int, pico_sip_fwd: int, pico_rtp_fwd: int, verbose: bool = False):
+    def __init__(self, sip_port: int, rtp_port: int, pico_sip_fwd: int, pico_rtp_fwd: int, verbose: bool = False,
+                 call_pkts=(10, 8)):
         self.verbose = verbose
+        self.call_pkts = call_pkts
         self.sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sip_sock.bind(("127.0.0.1", sip_port))
         self.sip_sock.settimeout(0.2)
@@ -152,6 +158,7 @@ class SipRtpPeer:
         self.rtp_rx_count = 0
         self.rtp_tx_count = 0
         self.tone_1khz_good_frames = 0
+        self.tone_1khz_peak = 0
         self.done = threading.Event()
 
         # Precompute one 20 ms 500 Hz mu-law frame to send back to Pico
@@ -319,6 +326,7 @@ class SipRtpPeer:
             p_noise = goertzel_power(pcm, 350.0) + goertzel_power(pcm, 2300.0) + 1.0
             if p_1k > 1e6 and p_1k > p_noise * 20.0:
                 self.tone_1khz_good_frames += 1
+                self.tone_1khz_peak = max(self.tone_1khz_peak, max(abs(x) for x in pcm))
 
             rx_this_call += 1
             self.rtp_rx_count += 1
@@ -364,27 +372,29 @@ class SipRtpPeer:
                 self.error = "Timed out waiting for REGISTER + Digest auth"
                 return
 
-            self._run_one_call(1, target_rtp_pkts=10)
-            self._run_one_call(2, target_rtp_pkts=8)
+            for n, pkts in enumerate(self.call_pkts, 1):
+                self._run_one_call(n, target_rtp_pkts=pkts)
         except Exception as e:
             self.error = str(e)
         finally:
             self.done.set()
 
 
-def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
-    print("\n=== [Test 2] pico_ua SIP + Digest Auth + 2x G.711 RTP Audio Calls in rp2040js ===")
-    # Pick unused host ports for SIP forwarding and RTP forwarding
-    def free_udp_port():
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        p = s.getsockname()[1]
-        s.close()
-        return p
+def free_udp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
+
+def launch_pico_ua(sim_build: Path, pico_args: str, sim_args=(), verbose: bool = False,
+                   call_pkts=(10, 8)):
+    """Run pico_ua in rp2040js against SipRtpPeer; returns (stdout, peer)."""
     pico_sip_fwd = free_udp_port()
     pico_rtp_fwd = free_udp_port()
-    peer = SipRtpPeer(0, 0, pico_sip_fwd, pico_rtp_fwd, verbose=verbose)
+    peer = SipRtpPeer(0, 0, pico_sip_fwd, pico_rtp_fwd, verbose=verbose,
+                      call_pkts=call_pkts)
 
     t = threading.Thread(target=peer.run, daemon=True)
     t.start()
@@ -397,8 +407,10 @@ def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
             "--net",
             f"--udp-fwd={pico_sip_fwd}:5060",
             f"--udp-fwd={pico_rtp_fwd}:44000",
-            f"--args=-p 5060 -r 10.0.2.2:{peer.sip_port} -u pico -w secret --audio mock-tone --calls 2 --timeout 40",
-            "--timeout", "180",
+            f"--args=-p 5060 -r 10.0.2.2:{peer.sip_port} -u pico -w secret {pico_args} "
+            f"--calls {len(call_pkts)} --timeout 40",
+            "--timeout", os.environ.get("PICO_SIM_TIMEOUT", "180"),
+            *sim_args,
         ]
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -422,6 +434,12 @@ def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
         if stderr_text:
             print(stderr_text)
         raise AssertionError(f"pico_ua failed: rc={proc.returncode}, peer_error={peer.error}")
+    return stdout_text, peer
+
+
+def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
+    print("\n=== [Test 2] pico_ua SIP + Digest Auth + 2x G.711 RTP Audio Calls in rp2040js ===")
+    stdout_text, peer = launch_pico_ua(sim_build, "--audio mock-tone", verbose=verbose)
 
     call_stats = parse_kv_line(stdout_text, "PICO-CALL-STATS:")
     mem_stats = parse_kv_line(stdout_text, "PICO-STATS:")
@@ -446,8 +464,54 @@ def run_pico_ua_test(sim_build: Path, verbose: bool = False) -> dict:
     return mem_stats
 
 
+# GPIOs of the hardware audio test: pico_i2s_hw.h's I2S defaults, PWM on GP15
+I2S_BCLK, I2S_DIN, SPK_PWM = 10, 13, 15
+# The emulated mic's tone and the gain applied to it, and so the expected
+# peak in 16-bit samples
+MIC_DBFS, MIC_GAIN_DB = -26, 18
+MIC_PEAK = 32768 * 10 ** ((MIC_DBFS + MIC_GAIN_DB) / 20)
+
+
+def run_pico_ua_hw_audio_test(sim_build: Path, verbose: bool = False) -> None:
+    print("\n=== [Test 3] pico_ua I2S mic + PWM speaker (PIO, DMA, PWM emulated) ===")
+    capture = sim_build / "pwm_capture.raw"
+    capture.unlink(missing_ok=True)
+    stdout_text, peer = launch_pico_ua(
+        sim_build, f"--audio i2s --mic-gain {MIC_GAIN_DB} --spk-pwm {SPK_PWM}",
+        sim_args=[f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}",
+                  f"--pwm-capture={SPK_PWM},{capture}"],
+        verbose=verbose, call_pkts=(25, 25))
+
+    call_stats = parse_kv_line(stdout_text, "PICO-CALL-STATS:")
+    data = capture.read_bytes() if capture.exists() else b""
+    pcm = struct.unpack(f"<{len(data) // 2}h", data)
+    tone_frames = 0
+    for off in range(0, len(pcm) - 159, 160):
+        frame = pcm[off:off + 160]
+        p_500 = goertzel_power(frame, 500.0)
+        p_other = (goertzel_power(frame, 1000.0) + goertzel_power(frame, 350.0) +
+                   goertzel_power(frame, 2300.0) + 1.0)
+        if p_500 > 1e6 and p_500 > p_other * 20.0:
+            tone_frames += 1
+    print(f"  Host peer: rtp_rx={peer.rtp_rx_count}, 1kHz_mic_frames={peer.tone_1khz_good_frames}, "
+          f"mic peak {peer.tone_1khz_peak} (expected {MIC_PEAK:.0f})")
+    print(f"  PWM output: {len(pcm)} samples, {tone_frames} frames of 500 Hz from the host")
+    print(f"  Pico call stats: {call_stats}")
+
+    assert call_stats.get("calls") == 2, f"Expected 2 completed calls, got {call_stats}"
+    assert peer.tone_1khz_good_frames >= 30, (
+        f"Host did not get the I2S mic's 1 kHz tone ({peer.tone_1khz_good_frames} frames)")
+    assert abs(peer.tone_1khz_peak - MIC_PEAK) < MIC_PEAK * 0.1, (
+        f"Mic level {peer.tone_1khz_peak} is not {MIC_DBFS} dBFS + {MIC_GAIN_DB} dB")
+    assert tone_frames >= 20, (
+        f"PWM output did not carry the host's 500 Hz audio ({tone_frames} frames)")
+    # rp2040js runs PIO apart from the simulated clock, so the mic's frame
+    # rate (and so underrun counts) does not follow real time here.
+    print("  PASS: I2S mic -> RTP and RTP -> PWM speaker verified through PIO/DMA/PWM!")
+
+
 def check_footprint_gate(wifi_build: Path, sim_mem_stats: dict) -> None:
-    print("\n=== [Test 3] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/pico_ua.elf) ===")
+    print("\n=== [Test 4] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/pico_ua.elf) ===")
     elf = wifi_build / "pico_ua.elf"
     secs = elf_sections(elf)
 
@@ -505,6 +569,7 @@ def main():
 
     run_netcheck_test(args.sim_build)
     mem_stats = run_pico_ua_test(args.sim_build, verbose=args.verbose)
+    run_pico_ua_hw_audio_test(args.sim_build, verbose=args.verbose)
     check_footprint_gate(args.wifi_build, mem_stats)
     print("\nALL PICO W AUTONOMOUS CHECKS PASSED!")
 

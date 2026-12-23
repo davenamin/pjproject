@@ -19,7 +19,7 @@
 
 #include "pico_app.h"
 
-#define MAX_ARGS    20
+#define MAX_ARGS    32
 
 /* main() of pjlib-test, renamed by the build */
 int pjlib_test_main(int argc, char *argv[]);

@@ -37,27 +37,34 @@ Built at `-Os -ffunction-sections -fdata-sections -Wl,--gc-sections` with `arm-n
 
 | Target | Network | Flash (2,048 KB max) | Static RAM (`.data`+`.bss`) | Measured Active-Call Heap Peak | Estimated Total Peak SRAM (264 KB max) | Remaining SRAM Headroom |
 |---|---|---:|---:|---:|---:|---:|
-| `wifi/pico_ua.elf` | CYW43 Wi-Fi + USB CDC + I2S | **668.6 KB** (684,656 B) | **99.8 KB** (102,180 B) | **109.3 KB** (111,892 B) | **217.1 KB** (222,264 B)\* | **46.9 KB** (48,072 B) |
-| `sim/pico_ua.elf` | SLIP UART1 + I2S | 424.9 KB (435,116 B) | 90.7 KB (92,908 B) | 109.3 KB (111,892 B) | 208.0 KB (213,000 B)\* | 56.0 KB (57,336 B) |
-| `wifi/netcheck.elf` | CYW43 Wi-Fi + USB CDC | 360.7 KB (369,360 B) | 97.7 KB (100,000 B) | 0 KB | 105.7 KB\* | 158.3 KB |
-| `wifi/pjlib_test.elf` | CYW43 Wi-Fi + USB CDC | 490.0 KB (501,760 B) | 206.7 KB (211,660 B) | test-dependent | — | — |
+| `wifi/pico_ua.elf` | CYW43 Wi-Fi + USB CDC + I2S/PWM | **659.0 KB** (674,768 B) | **96.3 KB** (98,576 B) | **109.2 KB** (111,772 B) | **213.4 KB** (218,540 B)\* | **50.6 KB** (51,796 B) |
+| `sim/pico_ua.elf` | SLIP UART1 + I2S/PWM | 424.9 KB (435,076 B) | 90.8 KB (93,028 B) | 109.2 KB (111,772 B) | 208.0 KB (212,992 B)\* | 56.0 KB (57,344 B) |
+| `wifi/netcheck.elf` | CYW43 Wi-Fi + USB CDC | 351.1 KB (359,512 B) | 94.0 KB (96,284 B) | 0 KB | 102.0 KB (104,476 B)\* | 162.0 KB |
+| `wifi/pjlib_test.elf` | CYW43 Wi-Fi + USB CDC | 480.2 KB (491,752 B) | 203.1 KB (207,924 B) | test-dependent | — | — |
+
+These figures change with every build; `test_pico_voip.py` prints the current ones for `wifi/pico_ua.elf`.
 
 \* *Includes 8 KB reserved for RP2040 scratch/boot stacks (`0x20040000..0x20042000`). `wifi/pico_ua.elf` static RAM includes the CYW43 Wi-Fi driver, TinyUSB CDC console, lwIP (`PBUF_POOL_SIZE=8`, `MEM_SIZE=8192`), FreeRTOS heap (`26 KB`, 7,704 B minimum free during active call), and the 5,200 B static I2S ping-pong DMA buffers + RAM-resident DMA ISR.*
 
-After 2 consecutive SIP+RTP calls with Digest auth (`test_pico_voip.py`), residual libc heap is **4 B** (zero leaks), `app` task stack high-water mark is **1,332 B** free, and audio underruns/overruns are **0 / 0**.
+After 2 consecutive SIP+RTP calls with Digest auth (`test_pico_voip.py`), residual libc heap is **4 B** (zero leaks), `app` task stack high-water mark is **1,324 B** free, and audio underruns/overruns are **0 / 0**.
 
-## I2S Hardware Wiring (Default Pinout)
+## Audio Hardware Wiring (Default Pinout)
 
-`pico_i2s_hw.c` defaults to standard Philips 32-bit-per-channel I2S (compatible with **INMP441** / **SPH0645** mic + **MAX98357A** / **PCM5102A** DAC, or an integrated codec like **WM8960** / **SGTL5000** in slave mode):
+`pico_i2s_hw.c` drives standard Philips 32-bit-per-channel I2S (compatible with **INMP441** / **SPH0645** mic + **MAX98357A** / **PCM5102A** DAC, or an integrated codec like **WM8960** / **SGTL5000** in slave mode). The speaker can instead be driven by **PWM** (`pico_ua --spk-pwm GPIO`), and then I2S only clocks the mic.
 
 | Signal | Pico W GPIO | Pin | Notes |
 |---|---:|---:|---|
 | `BCLK` (Bit Clock) | GP10 | 14 | 512 kHz (8 kHz × 64 BCLK/frame) |
 | `LRCLK` / `WS` | GP11 | 15 | 8 kHz word select (must be `BCLK + 1`) |
-| `DOUT` (Speaker TX) | GP12 | 16 | Pico → DAC/amp (`DIN`) |
+| `DOUT` (Speaker TX) | GP12 | 16 | Pico → DAC/amp (`DIN`), unused with PWM |
 | `DIN` (Mic RX) | GP13 | 17 | Mic (`SD`/`DOUT`) → Pico |
+| PWM speaker (`--spk-pwm 15`) | GP15 | 20 | Any free GPIO; 122 kHz carrier, 10-bit levels |
 
-Override any pin via `pico_i2s_config` passed to `pico_i2s_hw_register(&cfg)`.
+**I2S MEMS mic (e.g. INMP441):** `VDD` → 3V3, `GND` → GND, `SCK` → GP10, `WS` → GP11, `SD` → GP13, and `L/R` → GND (left slot), or 3V3 together with `pico_ua --mic-right`. Such mics give low levels (−26 dBFS at 94 dB SPL), so `pico_ua` applies `--mic-gain 18` (dB, 0–48 in 6 dB steps) by default; use `--mic-gain 0` for a codec's line input.
+
+**Speaker:** the simplest option is an I2S amplifier module such as the **MAX98357A** (`BCLK` → GP10, `LRC` → GP11, `DIN` → GP12). With `--spk-pwm`, never connect a speaker directly to the GPIO: it would draw far more current than a pin can supply. Feed a small amplifier module (e.g. PAM8302 or an LM386 board) through an RC low-pass that removes the PWM carrier, such as 1 kΩ in series and 33 nF to GND. The PWM output rests low between calls and jumps to mid-level when a call's audio starts, so expect a click at the start and end of each call.
+
+Override any pin via `pico_i2s_config` (start from `pico_i2s_config_default()`) passed to `pico_i2s_hw_register(&cfg)`.
 
 ## Building
 
@@ -126,11 +133,12 @@ python3 tests/pico-sim/test_pico_voip.py \
 This verifies:
 1. **`netcheck`**: SLIP networking + `pj_gethostip() == 10.0.2.15` + 3/3 UDP echo.
 2. **`pico_ua`**: SIP `REGISTER` with 401 MD5 Digest challenge + 2 consecutive `INVITE -> 180 -> 200 -> ACK -> RTP -> BYE` calls with bidirectional G.711 PCMU waveform verification (Goertzel 1 kHz check on Pico→host RTP, energy check on host→Pico 500 Hz audio consumed by `pico_dev.c`), 0 audio underruns/overruns, and zero memory leaks.
-3. **Footprint Gate**: Enforces `wifi/pico_ua.elf` Flash ≤ 1,500 KB (actual: 658 KB / 2,048 KB) and combined `wifi/pico_ua.elf` static RAM + `sim` runtime active-call heap peak + 8 KB boot stacks ≤ 244 KB (actual: 213.4 KB / 264 KB, 50.6 KB headroom).
+3. **`pico_ua` hardware audio path**: the same calls with `--audio i2s --spk-pwm 15`, so the real PIO program, DMA chains and DMA-timer-paced PWM run in the emulator. The harness acts as an INMP441-style I2S mic sending a −26 dBFS 1 kHz tone, in step with the BCLK/LRCLK the firmware drives, and captures the PWM levels: the tone must reach the host at the level `--mic-gain` sets, and the host's 500 Hz must come out of the PWM.
+4. **Footprint Gate**: Enforces `wifi/pico_ua.elf` Flash ≤ 1,500 KB and combined `wifi/pico_ua.elf` static RAM + `sim` runtime active-call heap peak + 8 KB boot stacks ≤ 244 KB (current figures in the table above).
 
 ## Physical Hardware Bring-Up Checklist
 
-Everything above the ~150-line PIO/DMA shim and CYW43 driver is autonomously verified in Tiers 1–2. When bringing up on a physical Pico W + I2S hardware, verify:
+Everything except the CYW43 driver and the electrical side of audio is verified in Tiers 1–2 (the PIO program, DMA and PWM run in the emulator, though not with real-time accuracy). When bringing up on a physical Pico W + audio hardware, verify:
 
 1. **Wi-Fi association & DHCP**: Flash `wifi/netcheck.uf2` and confirm DHCP IP assignment and UDP echo over real CYW43439 RF.
 2. **I2S electrical clocks**: Probe `GP10` (512 kHz BCLK) and `GP11` (8 kHz LRCLK, 50% duty) during an active `pico_ua --audio i2s` call with a logic analyzer/scope.

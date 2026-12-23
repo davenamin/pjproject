@@ -41,14 +41,32 @@ node tests/pico-sim/run.mjs --image build-sim/netcheck.bin --net \
   - `10.0.2.3` — DNS relayed to the host resolver
 - `--udp-fwd HOSTPORT[:PICOPORT]` — forward host UDP port to a Pico UDP port.
 - `--timeout SEC` — wall-clock timeout (default 600s).
+- `--i2s-mic BCLK,DIN[,HZ[,DBFS[,right]]]` — act as a 24-bit I2S MEMS mic
+  (like the INMP441) on these GPIOs, sending a tone (default 1000 Hz at
+  −26 dBFS) in the left slot, or the right one.
+- `--pwm-capture GPIO,FILE` — save each PWM level the firmware sets on GPIO,
+  as 16-bit PCM, to FILE at exit.
+
+### Differences from rp2040js
+
+`run.mjs` works around rp2040js 1.4.4 where it differs from the RP2040:
+
+- Core 1 and the inter-core FIFO are not emulated: the FIFO reads as empty.
+- PIO state machines are clocked from simulated time, by their clock
+  divider; rp2040js steps them from a timer of its own, far slower than the
+  CPU, so I2S would run at a fraction of its rate.
+- DMA pacing timers run at clk_sys × X / Y; rp2040js inverts the fraction,
+  so a timer-paced channel would run unthrottled.
 
 ## End-to-End VoIP & Footprint Verification
 
 `test_pico_voip.py` runs `netcheck`, runs `pico_ua` against a local
 clock-agnostic SIP Registrar (Digest MD5 auth) + UAC + G.711 PCMU RTP peer
 for two consecutive calls (verifying bidirectional audio through
-`pjmedia-audiodev`'s `pico_dev.c`), and enforces RP2040 2 MB Flash and 264 KB
-SRAM limits against the `PICO_NET=wifi` ELF:
+`pjmedia-audiodev`'s `pico_dev.c`), runs them again through the I2S mic and
+PWM speaker hardware path with `--i2s-mic` and `--pwm-capture`, and
+enforces RP2040 2 MB Flash and 264 KB SRAM limits against the
+`PICO_NET=wifi` ELF:
 
 ```sh
 python3 tests/pico-sim/test_pico_voip.py \

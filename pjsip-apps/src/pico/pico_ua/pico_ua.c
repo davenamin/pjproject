@@ -36,7 +36,13 @@
  * Usage:
  *   pico_ua [-p PORT] [-r SERVER[:PORT]] [-u USER] [-w PASS]
  *           [-c TARGET_URI] [--audio i2s|mock-tone|loopback]
+ *           [--mic-gain DB] [--mic-right] [--spk-pwm GPIO]
  *           [--calls N] [--timeout SEC]
+ *
+ * With --audio i2s, --mic-gain (0 to 48 dB, in 6 dB steps, default 18)
+ * amplifies the I2S mic, which suits MEMS mics such as the INMP441 (use 0
+ * for a codec's line input), --mic-right takes it from the right slot, and
+ * --spk-pwm drives the speaker with PWM on GPIO instead of I2S DOUT.
  */
 #include <pjlib.h>
 #include <pjlib-util.h>
@@ -58,6 +64,7 @@
 #define RTP_PORT        44000
 #define AUDIO_CLOCK     8000
 #define AUDIO_SPF       160     /* 20 ms @ 8 kHz */
+#define MIC_GAIN_DB     18
 
 enum audio_mode {
     AUDIO_I2S,
@@ -90,6 +97,7 @@ static struct {
     const char          *pass;
     const char          *call_target;
     enum audio_mode      aud_mode;
+    pico_i2s_config      i2s_cfg;
     unsigned             max_calls;
     unsigned             timeout_sec;
 
@@ -478,9 +486,20 @@ static pj_status_t make_outbound_call(const char *target)
     return pjsip_inv_send_msg(g.inv, tdata);
 }
 
+static void set_mic_gain(int db)
+{
+    if (db < 0)
+        db = 0;
+    else if (db > 48)
+        db = 48;
+    g.i2s_cfg.rx_shift = 16 - (unsigned)db / 6;
+}
+
 static void parse_args(int argc, char *argv[])
 {
     int i;
+    pico_i2s_config_default(&g.i2s_cfg);
+    set_mic_gain(MIC_GAIN_DB);
     g.sip_port = 5060;
     g.user = "pico";
     g.pass = "";
@@ -512,6 +531,12 @@ static void parse_args(int argc, char *argv[])
             if (strcmp(m, "i2s") == 0) g.aud_mode = AUDIO_I2S;
             else if (strcmp(m, "loopback") == 0) g.aud_mode = AUDIO_LOOPBACK;
             else g.aud_mode = AUDIO_MOCK_TONE;
+        } else if (strcmp(argv[i], "--mic-gain") == 0 && i + 1 < argc) {
+            set_mic_gain(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--mic-right") == 0) {
+            g.i2s_cfg.rx_right = PJ_TRUE;
+        } else if (strcmp(argv[i], "--spk-pwm") == 0 && i + 1 < argc) {
+            g.i2s_cfg.pwm_pin = atoi(argv[++i]);
         }
     }
 }
@@ -540,7 +565,7 @@ int app_main(int argc, char *argv[])
     g.pool = pj_pool_create(&g.cp.factory, "pico_ua", 2048, 1024, NULL);
 
     if (g.aud_mode == AUDIO_I2S) {
-        pico_i2s_hw_register(NULL);
+        pico_i2s_hw_register(&g.i2s_cfg);
         pjmedia_pico_audio_set_mock_io(NULL, NULL, NULL);
     } else {
         pico_i2s_hw_unregister();

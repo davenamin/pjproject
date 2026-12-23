@@ -44,7 +44,7 @@ extern char __HeapLimit;
 #       define PICO_APP_ARGS_TIMEOUT_MS 3000
 #   endif
 #endif
-#define MAX_ARGS    16
+#define MAX_ARGS    32
 
 static char cmdline[256];
 static char *args[MAX_ARGS + 1];
@@ -183,6 +183,14 @@ static int split_cmdline(void)
         args[argc++] = p;
         while (*p && *p != ' ')
             ++p;
+    }
+    if (*p) {
+        *p++ = '\0';
+        while (*p == ' ')
+            ++p;
+        if (*p)
+            printf("Warning: arguments after the first %d ignored\n",
+                   MAX_ARGS - 1);
     }
     args[argc] = NULL;
     return argc;

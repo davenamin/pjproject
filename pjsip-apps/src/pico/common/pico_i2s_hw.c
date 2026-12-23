@@ -27,6 +27,10 @@
  *    (5,120 B total SRAM) for 20 ms frames at 8 kHz.
  *  - DMA ISR lives in RAM (__not_in_flash_func) and only resets channel
  *    addresses and wakes the PJMEDIA audio task via vTaskNotifyGiveFromISR().
+ *
+ * With pwm_pin set, the speaker is driven by PWM instead of I2S DOUT: DMA
+ * writes one PWM level per sample, paced by a DMA timer at the sample rate,
+ * and the PIO program only clocks the mic (its OUT goes nowhere).
  */
 #include <string.h>
 
@@ -35,6 +39,7 @@
 #include "hardware/dma.h"
 #include "hardware/irq.h"
 #include "hardware/pio.h"
+#include "hardware/pwm.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -58,6 +63,8 @@ typedef struct pico_i2s_hw_state
 
     int             tx_ch[2];
     int             rx_ch[2];
+    int             dma_timer;
+    uint            pwm_slice;
 
     unsigned        clock_rate;
     unsigned        samples_per_frame;
@@ -78,10 +85,59 @@ typedef struct pico_i2s_hw_state
 } pico_i2s_hw_state;
 
 static pico_i2s_hw_state g_i2s = {
-    .cfg = { PICO_I2S_PIN_BCLK, PICO_I2S_PIN_DOUT, PICO_I2S_PIN_DIN },
+    .cfg = { PICO_I2S_PIN_BCLK, PICO_I2S_PIN_DOUT, PICO_I2S_PIN_DIN,
+             PICO_I2S_RX_SHIFT, PJ_FALSE, -1 },
     .tx_ch = { -1, -1 },
     .rx_ch = { -1, -1 },
+    .dma_timer = -1,
 };
+
+#define PWM_LEVEL_MID   ((PICO_PWM_WRAP + 1u) / 2u)
+
+/* One TX word per sample: the level for both channels of the PWM slice */
+static uint32_t pwm_word(pj_int16_t pcm)
+{
+    uint32_t level = ((uint32_t)((int32_t)pcm + 32768) *
+                      (PICO_PWM_WRAP + 1u)) >> 16;
+    return level | (level << 16);
+}
+
+static uint32_t gcd_u32(uint32_t a, uint32_t b)
+{
+    while (b) {
+        uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+/* Pace a DMA timer at rate_hz: clk_sys * num / den */
+static void set_dma_timer_rate(uint timer, uint32_t sys_hz, uint32_t rate_hz)
+{
+    uint32_t g = gcd_u32(sys_hz, rate_hz);
+    uint32_t num = rate_hz / g, den = sys_hz / g;
+
+    if (num > 0xFFFF || den > 0xFFFF) {
+        num = 1;
+        den = (sys_hz + rate_hz / 2) / rate_hz;
+    }
+    dma_timer_set_fraction(timer, (uint16_t)num, (uint16_t)den);
+}
+
+/* Stop a ping-pong pair without one channel restarting the other */
+static void abort_pair(const int ch[2])
+{
+    int i;
+
+    for (i = 0; i < 2; ++i) {
+        hw_write_masked(&dma_hw->ch[ch[i]].al1_ctrl,
+                        (uint)ch[i] << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB,
+                        DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
+    }
+    for (i = 0; i < 2; ++i)
+        dma_channel_abort(ch[i]);
+}
 
 static void __not_in_flash_func(pico_i2s_dma_irq)(void)
 {
@@ -138,6 +194,7 @@ static pj_status_t i2s_hw_open(void *user_data,
     uint32_t bit_clk_x4;
     uint16_t div_int;
     uint8_t div_frac;
+    pj_bool_t use_pwm = (st->cfg.pwm_pin >= 0);
 
     if (channel_count != 1 || samples_per_frame == 0 ||
         samples_per_frame > PICO_I2S_MAX_FRAME_SAMPLES ||
@@ -163,28 +220,44 @@ static pj_status_t i2s_hw_open(void *user_data,
     {
         goto on_error;
     }
+    if (use_pwm) {
+        st->dma_timer = dma_claim_unused_timer(false);
+        if (st->dma_timer < 0)
+            goto on_error;
+    }
 
     st->clock_rate = clock_rate;
     st->samples_per_frame = samples_per_frame;
     st->dir = dir;
-    memset(st->tx_buf, 0, sizeof(st->tx_buf));
     memset(st->rx_buf, 0, sizeof(st->rx_buf));
+    if (use_pwm) {
+        for (unsigned i = 0; i < I2S_WORDS_PER_FRAME; ++i)
+            st->tx_buf[0][i] = st->tx_buf[1][i] = pwm_word(0);
+    } else {
+        memset(st->tx_buf, 0, sizeof(st->tx_buf));
+    }
 
     /* Configure GPIO pins for PIO */
     pio_gpio_init(st->pio, st->cfg.pin_bclk);
     pio_gpio_init(st->pio, st->cfg.pin_bclk + 1);
-    pio_gpio_init(st->pio, st->cfg.pin_dout);
+    if (!use_pwm)
+        pio_gpio_init(st->pio, st->cfg.pin_dout);
     pio_gpio_init(st->pio, st->cfg.pin_din);
 
     pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_bclk, 2, true);
-    pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_dout, 1, true);
+    if (!use_pwm)
+        pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_dout, 1,
+                                       true);
     pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_din, 1, false);
 
     sm_cfg = pico_i2s_program_get_default_config(st->offset);
     sm_config_set_sideset_pins(&sm_cfg, st->cfg.pin_bclk);
-    sm_config_set_out_pins(&sm_cfg, st->cfg.pin_dout, 1);
+    /* With PWM output, OUT drives no pin and, without autopull, never
+     * stalls the state machine waiting for data.
+     */
+    sm_config_set_out_pins(&sm_cfg, st->cfg.pin_dout, use_pwm ? 0 : 1);
     sm_config_set_in_pins(&sm_cfg, st->cfg.pin_din);
-    sm_config_set_out_shift(&sm_cfg, false, true, 32);
+    sm_config_set_out_shift(&sm_cfg, false, !use_pwm, 32);
     sm_config_set_in_shift(&sm_cfg, false, true, 32);
 
     /* Exact 16.8 fixed-point PIO clock divider (no float):
@@ -200,6 +273,17 @@ static pj_status_t i2s_hw_open(void *user_data,
     pio_sm_init(st->pio, st->sm, st->offset + pico_i2s_offset_entry_point,
                 &sm_cfg);
 
+    if (use_pwm) {
+        pwm_config pc = pwm_get_default_config();
+
+        st->pwm_slice = pwm_gpio_to_slice_num((uint)st->cfg.pwm_pin);
+        pwm_config_set_wrap(&pc, PICO_PWM_WRAP);
+        pwm_init(st->pwm_slice, &pc, false);
+        pwm_set_gpio_level((uint)st->cfg.pwm_pin, 0);
+        gpio_set_function((uint)st->cfg.pwm_pin, GPIO_FUNC_PWM);
+        set_dma_timer_rate((uint)st->dma_timer, sys_hz, clock_rate);
+    }
+
     /* Configure cross-chained ping-pong TX and RX DMA channels */
     for (int i = 0; i < 2; ++i) {
         dma_channel_config c;
@@ -208,13 +292,23 @@ static pj_status_t i2s_hw_open(void *user_data,
         channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
         channel_config_set_read_increment(&c, true);
         channel_config_set_write_increment(&c, false);
-        channel_config_set_dreq(&c, pio_get_dreq(st->pio, st->sm, true));
         channel_config_set_chain_to(&c, st->tx_ch[i ^ 1]);
-        dma_channel_configure(st->tx_ch[i], &c,
-                              &st->pio->txf[st->sm],
-                              st->tx_buf[i],
-                              samples_per_frame * 2u,
-                              false);
+        if (use_pwm) {
+            channel_config_set_dreq(&c,
+                                    dma_get_timer_dreq((uint)st->dma_timer));
+            dma_channel_configure(st->tx_ch[i], &c,
+                                  &pwm_hw->slice[st->pwm_slice].cc,
+                                  st->tx_buf[i],
+                                  samples_per_frame,
+                                  false);
+        } else {
+            channel_config_set_dreq(&c, pio_get_dreq(st->pio, st->sm, true));
+            dma_channel_configure(st->tx_ch[i], &c,
+                                  &st->pio->txf[st->sm],
+                                  st->tx_buf[i],
+                                  samples_per_frame * 2u,
+                                  false);
+        }
 
         c = dma_channel_get_default_config(st->rx_ch[i]);
         channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
@@ -240,6 +334,10 @@ on_error:
     for (int i = 0; i < 2; ++i) {
         if (st->tx_ch[i] >= 0) { dma_channel_unclaim(st->tx_ch[i]); st->tx_ch[i] = -1; }
         if (st->rx_ch[i] >= 0) { dma_channel_unclaim(st->rx_ch[i]); st->rx_ch[i] = -1; }
+    }
+    if (st->dma_timer >= 0) {
+        dma_timer_unclaim((uint)st->dma_timer);
+        st->dma_timer = -1;
     }
     pio_remove_program_and_unclaim_sm(&pico_i2s_program, st->pio, st->sm,
                                       st->offset);
@@ -269,6 +367,10 @@ static pj_status_t i2s_hw_start(void *user_data)
     dma_channel_set_irq1_enabled(st->rx_ch[1], true);
 
     pio_sm_clear_fifos(st->pio, st->sm);
+    if (st->cfg.pwm_pin >= 0) {
+        pwm_set_gpio_level((uint)st->cfg.pwm_pin, PWM_LEVEL_MID);
+        pwm_set_enabled(st->pwm_slice, true);
+    }
     dma_start_channel_mask((1u << st->tx_ch[0]) | (1u << st->rx_ch[0]));
     pio_sm_set_enabled(st->pio, st->sm, true);
 
@@ -299,11 +401,20 @@ static pj_status_t i2s_hw_wait_frame(void *user_data,
     if (rx_overruns_delta)
         *rx_overruns_delta = ovr;
 
-    /* Unpack left channel (MSB-aligned 32-bit I2S slot -> 16-bit signed PCM) */
+    /* Unpack the mic's MSB-aligned 32-bit slot to 16-bit signed PCM */
     if (rx_pcm) {
-        const uint32_t *src = st->rx_buf[idx];
-        for (unsigned i = 0; i < samples_per_frame; ++i)
-            rx_pcm[i] = (pj_int16_t)((int32_t)src[i * 2] >> 16);
+        const uint32_t *src = st->rx_buf[idx] + (st->cfg.rx_right ? 1 : 0);
+        unsigned shift = st->cfg.rx_shift;
+
+        for (unsigned i = 0; i < samples_per_frame; ++i) {
+            int32_t v = (int32_t)src[i * 2] >> shift;
+
+            if (v > 32767)
+                v = 32767;
+            else if (v < -32768)
+                v = -32768;
+            rx_pcm[i] = (pj_int16_t)v;
+        }
     }
 
     return PJ_SUCCESS;
@@ -328,8 +439,15 @@ static void i2s_hw_submit_tx(void *user_data,
     if (tx_underruns_delta)
         *tx_underruns_delta = udr;
 
-    /* Pack mono 16-bit PCM into MSB-aligned 32-bit stereo I2S slots (L=R) */
     uint32_t *dst = st->tx_buf[idx];
+
+    if (st->cfg.pwm_pin >= 0) {
+        for (unsigned i = 0; i < samples_per_frame; ++i)
+            dst[i] = pwm_word(tx_pcm[i]);
+        return;
+    }
+
+    /* Pack mono 16-bit PCM into MSB-aligned 32-bit stereo I2S slots (L=R) */
     for (unsigned i = 0; i < samples_per_frame; ++i) {
         uint32_t w = ((uint32_t)(uint16_t)tx_pcm[i]) << 16;
         dst[i * 2]     = w;
@@ -348,9 +466,17 @@ static void i2s_hw_stop(void *user_data)
     for (int i = 0; i < 2; ++i) {
         dma_channel_set_irq1_enabled(st->tx_ch[i], false);
         dma_channel_set_irq1_enabled(st->rx_ch[i], false);
-        dma_channel_abort(st->tx_ch[i]);
-        dma_channel_abort(st->rx_ch[i]);
     }
+    abort_pair(st->tx_ch);
+    abort_pair(st->rx_ch);
+    /* Abort may raise a spurious completion (RP2040-E13) */
+    dma_hw->ints1 = (1u << st->tx_ch[0]) | (1u << st->tx_ch[1]) |
+                    (1u << st->rx_ch[0]) | (1u << st->rx_ch[1]);
+    /* Rest low, so that no current flows through the speaker. The slice
+     * keeps running: a new level only takes effect when its counter wraps.
+     */
+    if (st->cfg.pwm_pin >= 0)
+        pwm_set_gpio_level((uint)st->cfg.pwm_pin, 0);
     st->audio_task = NULL;
     st->started = PJ_FALSE;
 }
@@ -368,6 +494,15 @@ static void i2s_hw_close(void *user_data)
         if (st->tx_ch[i] >= 0) { dma_channel_unclaim(st->tx_ch[i]); st->tx_ch[i] = -1; }
         if (st->rx_ch[i] >= 0) { dma_channel_unclaim(st->rx_ch[i]); st->rx_ch[i] = -1; }
     }
+    if (st->dma_timer >= 0) {
+        dma_timer_unclaim((uint)st->dma_timer);
+        st->dma_timer = -1;
+    }
+    if (st->cfg.pwm_pin >= 0) {
+        gpio_init((uint)st->cfg.pwm_pin);
+        gpio_set_dir((uint)st->cfg.pwm_pin, GPIO_OUT);
+        pwm_set_enabled(st->pwm_slice, false);
+    }
     pio_remove_program_and_unclaim_sm(&pico_i2s_program, st->pio, st->sm,
                                       st->offset);
     st->opened = PJ_FALSE;
@@ -381,6 +516,16 @@ static const pjmedia_pico_audio_hw_ops pico_i2s_hw_ops = {
     .stop       = i2s_hw_stop,
     .close      = i2s_hw_close,
 };
+
+void pico_i2s_config_default(pico_i2s_config *cfg)
+{
+    cfg->pin_bclk = PICO_I2S_PIN_BCLK;
+    cfg->pin_dout = PICO_I2S_PIN_DOUT;
+    cfg->pin_din = PICO_I2S_PIN_DIN;
+    cfg->rx_shift = PICO_I2S_RX_SHIFT;
+    cfg->rx_right = PJ_FALSE;
+    cfg->pwm_pin = -1;
+}
 
 void pico_i2s_hw_register(const pico_i2s_config *cfg)
 {

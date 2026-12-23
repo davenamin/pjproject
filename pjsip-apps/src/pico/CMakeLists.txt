@@ -144,6 +144,7 @@ target_link_libraries(pico_i2s_hw INTERFACE
   hardware_dma
   hardware_irq
   hardware_clocks
+  hardware_pwm
 )
 
 # Pico W SIP + G.711 RTP + I2S audio user agent
