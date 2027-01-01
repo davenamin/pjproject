@@ -169,13 +169,15 @@ pico_app_target(pico_ua)
 # SIP calling, CALL/VOL buttons, WS2812B status LEDs, INMP441 + MAX98357A I2S)
 set(TOY_WIFI_SSID "ToyPhoneNet" CACHE STRING "Toy phone Wi-Fi SSID to join or host")
 set(TOY_WIFI_PASSWORD "toyphone123" CACHE STRING "Toy phone Wi-Fi WPA2 password (empty for open)")
-set(TOY_DEFAULT_SPK_VOL "60" CACHE STRING "Toy phone default speaker volume (0-100)")
+set(TOY_DEFAULT_SPK_VOL "50" CACHE STRING "Toy phone default speaker volume (0-100)")
 set(TOY_MIC_GAIN_DB "18" CACHE STRING "Toy phone I2S mic gain in dB (0-48)")
-set(TOY_WS2812_COUNT "2" CACHE STRING "Number of WS2812B LEDs on TOY_PIN_WS2812 (1-4)")
+set(TOY_WS2812_COUNT "1" CACHE STRING "Number of WS2812B LEDs on TOY_PIN_WS2812 (1-4)")
+option(TOY_VOLUME_PARENT_LOCK "Lock runtime volume changes; hold CALL at power-on to set volume" OFF)
 
 set(TOY_PHONE_SRCS
   toy_phone/toy_phone.c
   toy_phone/toy_net.c
+  toy_phone/toy_nv.c
   toy_phone/toy_ui.c
 )
 if(PICO_NET STREQUAL "wifi")
@@ -197,6 +199,7 @@ target_compile_definitions(toy_phone PRIVATE
   TOY_DEFAULT_SPK_VOL=${TOY_DEFAULT_SPK_VOL}
   TOY_MIC_GAIN_DB=${TOY_MIC_GAIN_DB}
   TOY_WS2812_COUNT=${TOY_WS2812_COUNT}
+  TOY_VOLUME_PARENT_LOCK=$<BOOL:${TOY_VOLUME_PARENT_LOCK}>
 )
 target_link_libraries(toy_phone
   pjproject_pjsip_ua
@@ -206,5 +209,8 @@ target_link_libraries(toy_phone
   pico_i2s_hw
   pico_unique_id
 )
+if(PICO_NET STREQUAL "wifi")
+  target_link_libraries(toy_phone hardware_flash)
+endif()
 pico_app_target(toy_phone)
 

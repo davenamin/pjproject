@@ -124,7 +124,7 @@
 
 /* Software speaker volume (0..100%) */
 #ifndef TOY_DEFAULT_SPK_VOL
-#   define TOY_DEFAULT_SPK_VOL          60
+#   define TOY_DEFAULT_SPK_VOL          50
 #endif
 #ifndef TOY_VOL_STEP
 #   define TOY_VOL_STEP                 15
@@ -136,10 +136,22 @@
 #   define TOY_VOL_MAX                  100
 #endif
 
+/* Set to 1 to lock runtime volume changes ("parent-lock"):
+ *   0 (default): Short-press CALL = call/answer/hangup; Long-press CALL
+ *                (>= 700 ms) cycles volume 25/50/75/100% and saves to flash.
+ *                Holding CALL on power-on also enters Volume Setup Mode.
+ *   1 (locked) : Runtime long-press never changes volume; hold CALL while
+ *                switching power ON to enter Volume Setup Mode, press to
+ *                cycle 25/50/75/100%, then wait 3 s to save to flash.
+ */
+#ifndef TOY_VOLUME_PARENT_LOCK
+#   define TOY_VOLUME_PARENT_LOCK       0
+#endif
+
 /* --- Physical Controls & WS2812B LEDs ------------------------------------ */
 
 /* Active-low pushbuttons wired GPIO -> button -> GND (internal pull-up).
- * Set VOL_UP / VOL_DOWN to -1 if not populated.
+ * Only CALL is required; set VOL_UP / VOL_DOWN to -1 if not populated.
  */
 #ifndef TOY_PIN_BTN_CALL
 #   define TOY_PIN_BTN_CALL             14
@@ -153,15 +165,21 @@
 #ifndef TOY_BTN_DEBOUNCE_MS
 #   define TOY_BTN_DEBOUNCE_MS          35
 #endif
+#ifndef TOY_BTN_LONG_PRESS_MS
+#   define TOY_BTN_LONG_PRESS_MS        700
+#endif
+#ifndef TOY_BTN_LONG_REPEAT_MS
+#   define TOY_BTN_LONG_REPEAT_MS       700
+#endif
 
 /* WS2812B NeoPixel data pin (-1 to disable), LED count (1 or 2), and
- * max brightness (0..255; ~48 keeps 2 LEDs <20 mA safe on 3V3(OUT)).
+ * max brightness (0..255; ~48 keeps 1-2 LEDs <20 mA safe on 3V3(OUT)).
  */
 #ifndef TOY_PIN_WS2812
 #   define TOY_PIN_WS2812               17
 #endif
 #ifndef TOY_WS2812_COUNT
-#   define TOY_WS2812_COUNT             2
+#   define TOY_WS2812_COUNT             1
 #endif
 #ifndef TOY_WS2812_BRIGHTNESS
 #   define TOY_WS2812_BRIGHTNESS        48

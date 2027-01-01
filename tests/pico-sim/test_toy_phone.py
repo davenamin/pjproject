@@ -201,7 +201,7 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
         f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}",
         f"--i2s-dac={I2S_BCLK},{I2S_DOUT},{capture}",
         f"--args=-p 5060 --disc-port 5061 --beacon-dst 10.0.2.2:{host_disc_port} "
-        f"--spk-vol 80 --mic-gain {MIC_GAIN_DB} --calls 2 --timeout 60",
+        f"--spk-vol 50 --mic-gain {MIC_GAIN_DB} --calls 2 --timeout 60",
         "--timeout", os.environ.get("PICO_SIM_TIMEOUT", "240"),
     ]
 
@@ -235,7 +235,7 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
                     discovered_ev.set()
             if "Ringing! Press CALL button to answer." in line:
                 ringing_ev.set()
-            if "Speaker volume -> 65%" in line:
+            if "Speaker volume -> 75%" in line:
                 vol_ev.set()
 
     rt = threading.Thread(target=reader, daemon=True)
@@ -314,11 +314,11 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
         assert got_cancel_c, "Peer C did not receive CANCEL when Peer B answered!"
         print("  [2/4] Ring-All PASS: INVITE sent to Peer B & C, Peer B answered, Peer C CANCELed!")
 
-        # Exchange real I2S G.711 RTP with Peer B and test live VOL- (80% -> 65%)
-        proc.stdin.write("vol-\n")
+        # Exchange real I2S G.711 RTP with Peer B and test live 1-button long-press volume cycle (50% -> 75%)
+        proc.stdin.write("vol\n")
         proc.stdin.flush()
         rx1, good1, peak1 = peer_b.exchange_rtp(target_pkts=18)
-        assert vol_ev.wait(timeout=5.0), "VOL- did not change volume to 65%"
+        assert vol_ev.wait(timeout=5.0), "Single-button vol cycle did not change volume to 75%"
         assert good1 >= 12, f"Call 1 mic 1kHz tone failed ({good1}/{rx1})"
 
         # Press CALL to hang up active call (Pico sends BYE to Peer B)
@@ -338,7 +338,7 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
             f"To: {sip_hdr(bye_msg, 'To')}\r\nCall-ID: {sip_hdr(bye_msg, 'Call-ID')}\r\n"
             f"CSeq: {sip_hdr(bye_msg, 'CSeq')}\r\nContent-Length: 0\r\n\r\n"
         )
-        print(f"  [3/4] Call 1 RTP + Live VOL- + Hangup PASS: {good1}/{rx1} 1kHz mic frames (peak={peak1})")
+        print(f"  [3/4] Call 1 RTP + Live 1-Btn Vol Cycle + Hangup PASS: {good1}/{rx1} 1kHz mic frames (peak={peak1})")
 
         # 3. Incoming Call from Peer C: verify 180 Ringing (no auto-answer), then press CALL to answer!
         time.sleep(0.5)
@@ -448,7 +448,7 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
     print(f"  Toy call stats: {call_stats}")
     print(f"  Toy mem  stats: {mem_stats}")
 
-    # Verify I2S DAC speaker output captured 500 Hz audio (at 65% vol) with 0 L/R mismatch
+    # Verify I2S DAC speaker output captured 500 Hz audio (at 75% vol) with 0 L/R mismatch
     data = capture.read_bytes() if capture.exists() else b""
     pcm = struct.unpack(f"<{len(data) // 2}h", data)
     mismatches = sum(1 for l, r in zip(pcm[0::2], pcm[1::2]) if l != r)
@@ -467,7 +467,8 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
     assert call_stats.get("out_inv") == 2, f"Expected 2 Ring-All INVITEs: {call_stats}"
     assert call_stats.get("out_cancel") >= 1, f"Expected CANCEL of losing peer: {call_stats}"
     assert call_stats.get("in_ring") == 1 and call_stats.get("in_ans") == 1, f"Bad incoming stats: {call_stats}"
-    assert call_stats.get("vol") == 65, f"Expected final vol=65: {call_stats}"
+    assert call_stats.get("vol") == 75, f"Expected final vol=75: {call_stats}"
+    assert "saved speaker volume 75%" in stdout_text, "Deferred NV volume save did not run"
     assert call_stats.get("aud_udr", 0) == 0, f"Unexpected audio underruns: {call_stats}"
     assert call_stats.get("aud_ovr", 0) == 0, f"Unexpected audio overruns: {call_stats}"
     assert mismatches == 0, f"I2S L/R mismatch in {mismatches} frames"
@@ -478,8 +479,78 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
     return mem_stats
 
 
+def run_parent_lock_test(sim_build: Path, verbose: bool = False) -> None:
+    print("\n=== [Test 2] toy_phone Parent-Lock + Boot Volume Setup Mode ===")
+    cmd = [
+        "node", str(RUN_MJS),
+        "--image", str(sim_build / "toy_phone.bin"),
+        "--net",
+        "--stdin",
+        "--args=--parent-lock --boot-vol-setup --spk-vol 50 --timeout 20",
+        "--timeout", os.environ.get("PICO_SIM_TIMEOUT", "120"),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    out_lines = []
+    boot_setup_ev = threading.Event()
+    saved_ev = threading.Event()
+    ready_ev = threading.Event()
+    status_ev = threading.Event()
+
+    def reader():
+        for line in proc.stdout:
+            out_lines.append(line)
+            if verbose:
+                sys.stdout.write(f"  [pico] {line}")
+                sys.stdout.flush()
+            if "Boot Volume Setup Mode" in line:
+                boot_setup_ev.set()
+            if "saved speaker volume 75%" in line:
+                saved_ev.set()
+            if "ready at 10.0.2.15:5060" in line:
+                ready_ev.set()
+            if "TOY-STATUS:" in line:
+                status_ev.set()
+
+    rt = threading.Thread(target=reader, daemon=True)
+    rt.start()
+    try:
+        assert boot_setup_ev.wait(timeout=20.0), "Did not enter Boot Volume Setup Mode"
+        # Press CALL once during boot setup: 50% -> 75%
+        proc.stdin.write("call\n")
+        proc.stdin.flush()
+        # Wait for 3.5 s inactivity auto-save + normal boot
+        assert saved_ev.wait(timeout=30.0), "Did not save 75% volume after boot setup"
+        assert ready_ev.wait(timeout=20.0), "Did not continue to normal SIP boot"
+
+        # Verify runtime volume changes are blocked under --parent-lock
+        proc.stdin.write("vol\nvol-\nvol+\nstatus\nquit\n")
+        proc.stdin.flush()
+        assert status_ev.wait(timeout=15.0), "Did not receive TOY-STATUS"
+        proc.stdin.close()
+        proc.wait(timeout=20)
+        rt.join(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    stdout_text = "".join(out_lines)
+    status_kv = parse_kv_line(stdout_text, "TOY-STATUS:")
+    print(f"  Parent-lock status: {status_kv}")
+    assert proc.returncode == 0, f"parent-lock test failed rc={proc.returncode}\n{stdout_text}"
+    assert status_kv.get("vol") == 75, f"Expected vol=75 locked, got {status_kv}"
+    assert status_kv.get("lock") == 1, f"Expected lock=1, got {status_kv}"
+    print("  PASS: Boot Volume Setup saved 75% and parent-lock blocked runtime volume changes!")
+
+
 def check_toy_footprint(wifi_build: Path, sim_mem_stats: dict) -> None:
-    print("\n=== [Test 2] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/toy_phone.elf) ===")
+    print("\n=== [Test 3] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/toy_phone.elf) ===")
     elf = wifi_build / "toy_phone.elf"
     secs = elf_sections(elf)
 
@@ -524,6 +595,7 @@ def main():
     args = ap.parse_args()
 
     mem_stats = run_toy_phone_test(args.sim_build, verbose=args.verbose)
+    run_parent_lock_test(args.sim_build, verbose=args.verbose)
     check_toy_footprint(args.wifi_build, mem_stats)
     print("\nALL TOY PHONE AUTONOMOUS CHECKS PASSED!")
 

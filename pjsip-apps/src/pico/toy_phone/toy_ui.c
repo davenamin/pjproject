@@ -23,6 +23,9 @@
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
 
+#include "FreeRTOS.h"
+#include "task.h"
+
 #include "ws2812.pio.h"
 #include "toy_phone_config.h"
 #include "toy_net.h"
@@ -35,12 +38,18 @@ typedef struct btn_state {
     uint8_t  stable;        /* 1 = released, 0 = pressed */
     uint8_t  last_raw;
     uint32_t changed_ms;
+    /* Long-press tracking (used for CALL button when unlocked) */
+    uint8_t  pressed_valid; /* 1 only if press started cleanly from released */
+    uint8_t  long_fired;
+    uint32_t press_start_ms;
+    uint32_t next_repeat_ms;
 } btn_state_t;
 
 static struct {
     btn_state_t    btn_call;
     btn_state_t    btn_vol_up;
     btn_state_t    btn_vol_down;
+    int            allow_long_press_vol;
 
     int            ws_ready;
     PIO            ws_pio;
@@ -51,6 +60,8 @@ static struct {
     uint32_t       last_led_ms;
 
     toy_ui_state_t state;
+    unsigned       vol_display;
+    uint32_t       vol_until_ms;
     uint32_t       error_until_ms;
 
     char           cmd_buf[32];
@@ -64,10 +75,10 @@ static uint32_t now_ms(void)
 
 static void btn_init(btn_state_t *b, int pin)
 {
+    memset(b, 0, sizeof(*b));
     b->pin = pin;
     b->stable = 1;
     b->last_raw = 1;
-    b->changed_ms = 0;
     if (pin >= 0 && pin < (int)NUM_BANK0_GPIOS) {
         uint8_t init_lvl;
         gpio_init((uint)pin);
@@ -99,12 +110,80 @@ static int btn_poll_pressed(btn_state_t *b, uint32_t now)
     return 0;
 }
 
+static toy_btn_event_t poll_call_btn(btn_state_t *b, uint32_t now)
+{
+    uint8_t raw;
+
+    if (b->pin < 0 || b->pin >= (int)NUM_BANK0_GPIOS)
+        return TOY_EVT_NONE;
+
+    if (!g_ui.allow_long_press_vol) {
+        /* Parent-locked: immediate single-press response, never cycles volume */
+        return btn_poll_pressed(b, now) ? TOY_EVT_CALL : TOY_EVT_NONE;
+    }
+
+    raw = gpio_get((uint)b->pin) ? 1 : 0;
+    if (raw != b->last_raw) {
+        b->last_raw = raw;
+        b->changed_ms = now;
+    } else if (raw != b->stable && (now - b->changed_ms) >= TOY_BTN_DEBOUNCE_MS) {
+        b->stable = raw;
+        if (raw == 0) {
+            /* Clean press down from released state */
+            b->pressed_valid = 1;
+            b->long_fired = 0;
+            b->press_start_ms = now;
+            b->next_repeat_ms = now + TOY_BTN_LONG_PRESS_MS;
+        } else {
+            /* Button released */
+            if (b->pressed_valid) {
+                uint8_t was_long = b->long_fired;
+                b->pressed_valid = 0;
+                b->long_fired = 0;
+                return was_long ? TOY_EVT_VOL_SAVE : TOY_EVT_CALL;
+            }
+        }
+    }
+
+    if (b->stable == 0 && b->pressed_valid &&
+        (int32_t)(now - b->next_repeat_ms) >= 0)
+    {
+        b->long_fired = 1;
+        b->next_repeat_ms = now + TOY_BTN_LONG_REPEAT_MS;
+        return TOY_EVT_VOL_CYCLE;
+    }
+
+    return TOY_EVT_NONE;
+}
+
 static uint32_t pack_grb(uint8_t r, uint8_t g, uint8_t b, uint8_t scale)
 {
     uint32_t sr = ((uint32_t)r * scale) >> 8;
     uint32_t sg = ((uint32_t)g * scale) >> 8;
     uint32_t sb = ((uint32_t)b * scale) >> 8;
     return ((sg << 16) | (sr << 8) | sb) << 8;
+}
+
+/* Map speaker volume (15..100%) to a clear 1-LED color/brightness preview:
+ *   <=35% : dim purple
+ *   <=60% : medium magenta-purple
+ *   <=85% : bright pink-white
+ *   > 85% : bright white
+ */
+static uint32_t volume_led_color(unsigned vol, uint8_t max_br)
+{
+    if (vol <= 35) {
+        uint8_t s = (uint8_t)(max_br / 3 + 4);
+        return pack_grb(160, 0, 255, s);
+    }
+    if (vol <= 60) {
+        uint8_t s = (uint8_t)((max_br * 2) / 3);
+        return pack_grb(220, 40, 255, s);
+    }
+    if (vol <= 85) {
+        return pack_grb(255, 130, 255, max_br);
+    }
+    return pack_grb(255, 255, 255, max_br);
 }
 
 static void ws2812_write(const uint32_t *grb_words, unsigned count)
@@ -119,10 +198,13 @@ static void ws2812_write(const uint32_t *grb_words, unsigned count)
 }
 
 void toy_ui_init(int pin_btn_call, int pin_btn_vol_up, int pin_btn_vol_down,
-                 int pin_ws2812, unsigned ws2812_count, uint8_t brightness)
+                 int pin_ws2812, unsigned ws2812_count, uint8_t brightness,
+                 int allow_long_press_vol)
 {
     memset(&g_ui, 0, sizeof(g_ui));
     g_ui.state = TOY_UI_BOOTING;
+    g_ui.vol_display = TOY_DEFAULT_SPK_VOL;
+    g_ui.allow_long_press_vol = allow_long_press_vol ? 1 : 0;
     g_ui.ws_brightness = brightness ? brightness : 32;
     g_ui.ws_count = ws2812_count > MAX_WS2812_LEDS ? MAX_WS2812_LEDS : ws2812_count;
 
@@ -164,9 +246,44 @@ void toy_ui_set_state(toy_ui_state_t state)
     g_ui.state = state;
 }
 
+void toy_ui_set_vol_display(unsigned vol)
+{
+    g_ui.vol_display = vol;
+}
+
+void toy_ui_flash_volume(unsigned vol, uint32_t duration_ms)
+{
+    g_ui.vol_display = vol;
+    g_ui.vol_until_ms = now_ms() + duration_ms;
+}
+
 void toy_ui_flash_error(uint32_t duration_ms)
 {
     g_ui.error_until_ms = now_ms() + duration_ms;
+}
+
+int toy_ui_call_btn_raw_pressed(void)
+{
+    int pin = g_ui.btn_call.pin;
+    if (pin < 0 || pin >= (int)NUM_BANK0_GPIOS)
+        return 0;
+    return gpio_get((uint)pin) == 0 ? 1 : 0;
+}
+
+void toy_ui_wait_call_btn_release(void)
+{
+    int pin = g_ui.btn_call.pin;
+    if (pin < 0 || pin >= (int)NUM_BANK0_GPIOS)
+        return;
+    while (gpio_get((uint)pin) == 0) {
+        toy_ui_tick();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    vTaskDelay(pdMS_TO_TICKS(TOY_BTN_DEBOUNCE_MS));
+    g_ui.btn_call.stable = 1;
+    g_ui.btn_call.last_raw = 1;
+    g_ui.btn_call.pressed_valid = 0;
+    g_ui.btn_call.long_fired = 0;
 }
 
 void toy_ui_tick(void)
@@ -178,6 +295,8 @@ void toy_ui_tick(void)
     int onboard = 0;
     int err_active = (g_ui.error_until_ms != 0 &&
                       (int32_t)(g_ui.error_until_ms - now) > 0);
+    int vol_active = (g_ui.vol_until_ms != 0 &&
+                      (int32_t)(g_ui.vol_until_ms - now) > 0);
 
     if (now - g_ui.last_led_ms < 40)
         return;
@@ -185,12 +304,18 @@ void toy_ui_tick(void)
 
     if (!err_active)
         g_ui.error_until_ms = 0;
+    if (!vol_active)
+        g_ui.vol_until_ms = 0;
 
     if (err_active) {
         int on = ((now / 150) & 1) == 0;
         led0 = on ? pack_grb(255, 0, 0, br) : 0;
         led1 = led0;
         onboard = on;
+    } else if (vol_active) {
+        led0 = volume_led_color(g_ui.vol_display, br);
+        led1 = led0;
+        onboard = 1;
     } else {
         switch (g_ui.state) {
         case TOY_UI_BOOTING: {
@@ -201,6 +326,13 @@ void toy_ui_tick(void)
             led0 = pack_grb(255, 140, 0, s);
             led1 = 0;
             onboard = ((now / 500) & 1) == 0;
+            break;
+        }
+        case TOY_UI_VOL_SETUP: {
+            /* Steady volume color preview with slow heartbeat on onboard LED */
+            led0 = volume_led_color(g_ui.vol_display, br);
+            led1 = led0;
+            onboard = ((now / 250) & 1) == 0;
             break;
         }
         case TOY_UI_IDLE_ALONE:
@@ -260,6 +392,11 @@ static toy_btn_event_t poll_serial_cmd(void)
             {
                 return TOY_EVT_CALL;
             }
+            if (strcmp(g_ui.cmd_buf, "vol") == 0 ||
+                strcmp(g_ui.cmd_buf, "long") == 0)
+            {
+                return TOY_EVT_VOL_CYCLE;
+            }
             if (strcmp(g_ui.cmd_buf, "vol+") == 0)
                 return TOY_EVT_VOL_UP;
             if (strcmp(g_ui.cmd_buf, "vol-") == 0)
@@ -280,20 +417,18 @@ static toy_btn_event_t poll_serial_cmd(void)
 toy_btn_event_t toy_ui_poll_event(void)
 {
     uint32_t now = now_ms();
-    toy_btn_event_t se;
+    toy_btn_event_t ev;
 
-    if (btn_poll_pressed(&g_ui.btn_call, now))
-        return TOY_EVT_CALL;
+    ev = poll_call_btn(&g_ui.btn_call, now);
+    if (ev != TOY_EVT_NONE)
+        return ev;
+
     if (btn_poll_pressed(&g_ui.btn_vol_up, now))
         return TOY_EVT_VOL_UP;
     if (btn_poll_pressed(&g_ui.btn_vol_down, now))
         return TOY_EVT_VOL_DOWN;
 
-    se = poll_serial_cmd();
-    if (se != TOY_EVT_NONE)
-        return se;
-
-    return TOY_EVT_NONE;
+    return poll_serial_cmd();
 }
 
 /* --- Fixed-point 8 kHz dual-tone synthesizer (zero float) ---------------- */
@@ -310,9 +445,6 @@ static const int16_t k_sin64[64] = {
     -8485, -7612, -6667, -5657, -4592, -3483, -2341, -1176
 };
 
-/* Phase increment for frequency f at 8000 Hz in 16-bit phase (65536 = 1 cycle):
- * step = round(f * 65536 / 8000)
- */
 #define PHASE_STEP_HZ(hz)   ((uint16_t)(((uint32_t)(hz) * 65536u + 4000u) / 8000u))
 
 static struct {
@@ -359,7 +491,6 @@ void toy_tone_fill_pcm(int16_t *pcm, unsigned samples)
             /* Classic double-ring cadence: 400 ON, 200 OFF, 400 ON, 2000 OFF */
             uint32_t m = ms % 3000u;
             on = (m < 400u) || (m >= 600u && m < 1000u);
-            /* Slight warble (440+480 vs 523+659) for cheerful toy ring */
             if (((ms / 50u) & 1u) == 0) {
                 step1 = PHASE_STEP_HZ(440);
                 step2 = PHASE_STEP_HZ(480);
@@ -395,6 +526,19 @@ void toy_tone_fill_pcm(int16_t *pcm, unsigned samples)
                 on = 1;
                 step1 = PHASE_STEP_HZ(880);
                 step2 = 0;
+            }
+            break;
+        }
+        case TOY_TONE_SAVED: {
+            if (ms >= 240u) {
+                g_tone.kind = TOY_TONE_NONE;
+                kind = TOY_TONE_NONE;
+            } else if (ms < 90u) {
+                on = 1;
+                step1 = PHASE_STEP_HZ(880);
+            } else if (ms >= 130u) {
+                on = 1;
+                step1 = PHASE_STEP_HZ(1175);
             }
             break;
         }

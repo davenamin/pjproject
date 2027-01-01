@@ -49,6 +49,7 @@
 #include "pico_i2s_hw.h"
 #include "toy_phone_config.h"
 #include "toy_net.h"
+#include "toy_nv.h"
 #include "toy_ui.h"
 
 #define THIS_FILE       "toy_phone"
@@ -115,6 +116,10 @@ static struct {
     int                  disc_port;
     pico_i2s_config      i2s_cfg;
     unsigned             spk_vol;
+    pj_bool_t            spk_vol_cli_set;
+    pj_bool_t            parent_lock;
+    pj_bool_t            boot_vol_setup;
+    uint32_t             vol_save_after_ms;
     pj_bool_t            use_i2s_hw;
     unsigned             max_calls;
     unsigned             timeout_sec;
@@ -724,16 +729,23 @@ static void handle_call_button(void)
     }
 }
 
-static void handle_volume_step(int delta)
+static void apply_volume(unsigned new_vol, pj_bool_t preview_led,
+                         pj_bool_t schedule_save)
 {
-    int nv = (int)g.spk_vol + delta;
-    if (nv < TOY_VOL_MIN)
-        nv = TOY_VOL_MIN;
-    else if (nv > TOY_VOL_MAX)
-        nv = TOY_VOL_MAX;
-    g.spk_vol = (unsigned)nv;
+    if (new_vol < TOY_VOL_MIN)
+        new_vol = TOY_VOL_MIN;
+    else if (new_vol > TOY_VOL_MAX)
+        new_vol = TOY_VOL_MAX;
+    g.spk_vol = new_vol;
 
     PJ_LOG(3, (THIS_FILE, "Speaker volume -> %u%%", g.spk_vol));
+    toy_ui_set_vol_display(g.spk_vol);
+    if (preview_led)
+        toy_ui_flash_volume(g.spk_vol, 800);
+    if (schedule_save) {
+        uint32_t when = now_ms() + 1500u;
+        g.vol_save_after_ms = when ? when : 1u;
+    }
 
     if (g.snd_port) {
         pjmedia_aud_stream_set_cap(
@@ -747,6 +759,48 @@ static void handle_volume_step(int delta)
             &g.spk_vol);
     } else {
         start_tone_player(TOY_TONE_CHIRP);
+    }
+}
+
+static void handle_volume_step(int delta)
+{
+    int nv;
+    if (g.parent_lock)
+        return;
+    nv = (int)g.spk_vol + delta;
+    if (nv < TOY_VOL_MIN)
+        nv = TOY_VOL_MIN;
+    else if (nv > TOY_VOL_MAX)
+        nv = TOY_VOL_MAX;
+    apply_volume((unsigned)nv, PJ_TRUE, PJ_TRUE);
+}
+
+static unsigned next_volume_preset(unsigned cur)
+{
+    static const unsigned k_presets[4] = { 25, 50, 75, 100 };
+    for (unsigned i = 0; i < 4; ++i) {
+        if (k_presets[i] > cur)
+            return k_presets[i];
+    }
+    return k_presets[0];
+}
+
+static void handle_volume_cycle(void)
+{
+    if (g.parent_lock)
+        return;
+    apply_volume(next_volume_preset(g.spk_vol), PJ_TRUE, PJ_TRUE);
+}
+
+static void maybe_flush_vol_save(pj_bool_t force_now)
+{
+    /* Only write RP2040 flash while no I2S DMA / RTP audio is running */
+    if (g.vol_save_after_ms != 0 &&
+        !g.snd_port && !g.tone_snd_port && !phone_is_busy() &&
+        (force_now || (int32_t)(now_ms() - g.vol_save_after_ms) >= 0))
+    {
+        g.vol_save_after_ms = 0;
+        toy_nv_save_vol(g.spk_vol);
     }
 }
 
@@ -1086,6 +1140,7 @@ static void parse_args(int argc, char *argv[])
     g.rtp_port = TOY_RTP_PORT;
     g.disc_port = TOY_DISCOVERY_PORT;
     g.spk_vol = TOY_DEFAULT_SPK_VOL;
+    g.parent_lock = TOY_VOLUME_PARENT_LOCK ? PJ_TRUE : PJ_FALSE;
     g.use_i2s_hw = PJ_TRUE;
     g.disc_sock = PJ_INVALID_SOCKET;
 
@@ -1117,12 +1172,19 @@ static void parse_args(int argc, char *argv[])
             if (v < 0) v = 0;
             else if (v > 100) v = 100;
             g.spk_vol = (unsigned)v;
+            g.spk_vol_cli_set = PJ_TRUE;
         } else if (strcmp(argv[i], "--mic-gain") == 0 && i + 1 < argc) {
             set_mic_gain(atoi(argv[++i]));
         } else if (strcmp(argv[i], "--mic-right") == 0) {
             g.i2s_cfg.rx_right = PJ_TRUE;
         } else if (strcmp(argv[i], "--spk-pwm") == 0 && i + 1 < argc) {
             g.i2s_cfg.pwm_pin = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--parent-lock") == 0) {
+            g.parent_lock = PJ_TRUE;
+        } else if (strcmp(argv[i], "--no-parent-lock") == 0) {
+            g.parent_lock = PJ_FALSE;
+        } else if (strcmp(argv[i], "--boot-vol-setup") == 0) {
+            g.boot_vol_setup = PJ_TRUE;
         } else if (strcmp(argv[i], "--calls") == 0 && i + 1 < argc) {
             g.max_calls = (unsigned)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
@@ -1133,15 +1195,79 @@ static void parse_args(int argc, char *argv[])
     }
 }
 
+/* Parent-friendly boot Volume Setup Mode:
+ * Entered by holding CALL while powering on (or --boot-vol-setup in sim).
+ * Each short press steps 25 -> 50 -> 75 -> 100% with an audible chirp and
+ * LED brightness/color preview. After 3.5 s of inactivity, plays a save
+ * chime and persists the chosen volume to flash before starting Wi-Fi.
+ */
+static void run_boot_volume_setup(void)
+{
+    uint32_t last_activity;
+
+    if (pjmedia_aud_subsys_init(&g.cp.factory) != PJ_SUCCESS)
+        return;
+
+    PJ_LOG(3, (THIS_FILE, "Boot Volume Setup Mode (current=%u%%) - press CALL to cycle, wait 3.5s to save",
+               g.spk_vol));
+    toy_ui_set_vol_display(g.spk_vol);
+    toy_ui_set_state(TOY_UI_VOL_SETUP);
+    toy_ui_tick();
+
+#if PICO_NET_WIFI
+    toy_ui_wait_call_btn_release();
+#endif
+
+    start_tone_player(TOY_TONE_CHIRP);
+    last_activity = now_ms();
+
+    for (;;) {
+        uint32_t now = now_ms();
+        toy_btn_event_t evt;
+
+        toy_ui_tick();
+        if (g.tone_snd_port && !toy_tone_is_active())
+            stop_tone_player();
+
+        evt = toy_ui_poll_event();
+        if (evt == TOY_EVT_CALL || evt == TOY_EVT_VOL_CYCLE ||
+            evt == TOY_EVT_VOL_UP)
+        {
+            g.spk_vol = next_volume_preset(g.spk_vol);
+            PJ_LOG(3, (THIS_FILE, "Boot Volume Setup -> %u%%", g.spk_vol));
+            toy_ui_set_vol_display(g.spk_vol);
+            start_tone_player(TOY_TONE_CHIRP);
+            last_activity = now;
+        } else if (evt == TOY_EVT_QUIT) {
+            break;
+        }
+
+        if (now - last_activity >= 3500u)
+            break;
+
+        pj_thread_sleep(20);
+    }
+
+    /* Confirm save with 2-note chime, stop I2S cleanly, then persist to flash */
+    start_tone_player(TOY_TONE_SAVED);
+    while (toy_tone_is_active()) {
+        toy_ui_tick();
+        pj_thread_sleep(20);
+    }
+    stop_tone_player();
+    toy_nv_save_vol(g.spk_vol);
+    pjmedia_aud_subsys_shutdown();
+}
+
 static void print_status(void)
 {
     unsigned idle = 0, total = count_peers(&idle);
     printf("TOY-STATUS: id=%s mode=%s ip=%s peers=%u idle_peers=%u "
-           "vol=%u active=%d ring=%d out=%u\n",
+           "vol=%u lock=%d active=%d ring=%d out=%u\n",
            g.board_id,
            toy_net_get_mode() == TOY_NET_AP ? "AP" :
            toy_net_get_mode() == TOY_NET_STA ? "STA" : "SIM",
-           g.local_ip, total, idle, g.spk_vol,
+           g.local_ip, total, idle, g.spk_vol, g.parent_lock ? 1 : 0,
            g.active_inv ? 1 : 0, g.ring_inv ? 1 : 0, count_outgoing_legs());
     fflush(stdout);
 }
@@ -1150,6 +1276,8 @@ int app_main(int argc, char *argv[])
 {
     pj_time_val start_tv, now_tv;
     uint32_t last_health_ms = 0;
+    unsigned saved_vol = 0;
+    pj_bool_t enter_boot_vol = PJ_FALSE;
     pj_status_t status;
     int rc = 0;
 
@@ -1157,8 +1285,14 @@ int app_main(int argc, char *argv[])
     toy_net_get_board_id(g.board_id);
     parse_args(argc, argv);
 
+    if (!g.spk_vol_cli_set && toy_nv_load_vol(&saved_vol)) {
+        g.spk_vol = saved_vol;
+    }
+
     toy_ui_init(TOY_PIN_BTN_CALL, TOY_PIN_BTN_VOL_UP, TOY_PIN_BTN_VOL_DOWN,
-                TOY_PIN_WS2812, TOY_WS2812_COUNT, TOY_WS2812_BRIGHTNESS);
+                TOY_PIN_WS2812, TOY_WS2812_COUNT, TOY_WS2812_BRIGHTNESS,
+                !g.parent_lock);
+    toy_ui_set_vol_display(g.spk_vol);
     toy_ui_set_state(TOY_UI_BOOTING);
 
     pj_log_set_level(3);
@@ -1177,6 +1311,20 @@ int app_main(int argc, char *argv[])
         pico_i2s_hw_register(&g.i2s_cfg);
         pjmedia_pico_audio_set_mock_io(NULL, NULL, NULL);
     }
+
+#if PICO_NET_WIFI
+    /* Enter parent-lock Volume Setup Mode if CALL is held for 250 ms at boot */
+    if (toy_ui_call_btn_raw_pressed()) {
+        pj_thread_sleep(250);
+        if (toy_ui_call_btn_raw_pressed())
+            enter_boot_vol = PJ_TRUE;
+    }
+#endif
+    if (g.boot_vol_setup)
+        enter_boot_vol = PJ_TRUE;
+
+    if (enter_boot_vol)
+        run_boot_volume_setup();
 
     pj_gettimeofday(&start_tv);
 
@@ -1235,6 +1383,9 @@ int app_main(int argc, char *argv[])
             if (g.tone_snd_port && !toy_tone_is_active())
                 stop_tone_player();
 
+            /* Safely persist any pending volume change once idle */
+            maybe_flush_vol_save(PJ_FALSE);
+
             /* Outgoing Ring-All timeout */
             if (count_outgoing_legs() > 0 &&
                 (now - g.outgoing_start_ms) >= TOY_RING_TIMEOUT_MS)
@@ -1254,6 +1405,13 @@ int app_main(int argc, char *argv[])
             if (evt == TOY_EVT_CALL) {
                 handle_call_button();
                 discovery_send_beacon();
+            } else if (evt == TOY_EVT_VOL_CYCLE) {
+                handle_volume_cycle();
+            } else if (evt == TOY_EVT_VOL_SAVE) {
+                if (!g.parent_lock) {
+                    uint32_t when = now_ms() + 300u;
+                    g.vol_save_after_ms = when ? when : 1u;
+                }
             } else if (evt == TOY_EVT_VOL_UP) {
                 handle_volume_step(TOY_VOL_STEP);
             } else if (evt == TOY_EVT_VOL_DOWN) {
@@ -1279,6 +1437,7 @@ int app_main(int argc, char *argv[])
         }
 
         stop_sip_stack();
+        maybe_flush_vol_save(PJ_TRUE);
         if (!g.quit)
             toy_net_disconnect();
     }

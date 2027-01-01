@@ -95,23 +95,27 @@ args> -p 5060 -r 192.168.1.10:5060 -u pico -w secret --audio i2s
 
 ### Standalone Toy Phone Firmware (`toy_phone`)
 
-`toy_phone.uf2` is a battery-friendly, headless Wi-Fi toy phone built directly on this PJSIP port (685.9 KB Flash, 47.1 KB SRAM headroom):
+`toy_phone.uf2` is a battery-friendly, headless Wi-Fi toy phone built directly on this PJSIP port (687.8 KB Flash, 46.9 KB SRAM headroom):
 
 - **Auto-STA / AP fallback**: Scans for `TOY_WIFI_SSID` on boot (with randomized jitter) and hosts that SSID at `192.168.4.1` with a built-in DHCP server if not found. Never blocks waiting for USB serial.
-- **Serverless peer discovery & Ring-All**: Discovers other toy phones via UDP port `5061`. Pressing `CALL` rings all idle phones in parallel; the first to press `CALL` answers 1-on-1 (G.711 over INMP441 + MAX98357A) and the others receive `CANCEL`.
+- **Serverless peer discovery & Ring-All**: Discovers other toy phones via UDP port `5061`. Short-pressing `CALL` rings all idle phones in parallel; the first to press `CALL` answers 1-on-1 (G.711 over INMP441 + MAX98357A) and the others receive `CANCEL`.
+- **Single-button volume + parent-lock (persisted in flash)**:
+  - **Unlocked (`TOY_VOLUME_PARENT_LOCK=OFF`, default)**: Hold `CALL` ≥ 0.7 s (idle or mid-call) to cycle speaker volume `25 / 50 / 75 / 100%` with LED purple→white preview and audible chirp; saved automatically to the last 4 KB flash sector once idle.
+  - **Parent-locked (`TOY_VOLUME_PARENT_LOCK=ON`)**: Runtime volume changes are disabled; hold `CALL` while switching power ON to enter Boot Volume Setup Mode, tap `CALL` to pick `25 / 50 / 75 / 100%`, and wait 3.5 s for the save chime.
 - **Controls & LEDs** (override any pin or default in `pjsip-apps/src/pico/toy_phone/toy_phone_config.h` or via CMake):
-  - `GP10`–`GP13`: I2S (`BCLK`, `LRCLK`, `DOUT` → MAX98357A, `DIN` ← INMP441)
-  - `GP14`: `CALL` button → `GND` (call / answer / cancel / hangup)
-  - `GP15` / `GP16`: optional `VOL+` / `VOL-` buttons → `GND`
-  - `GP17`: 1 or 2 daisy-chained **WS2812B** LEDs (amber pulse = Wi-Fi boot, blue = alone on hotspot, green = peer online, slow green blink = calling, fast cyan flash + ringtone = incoming call, teal = active call, red flash = busy/no peer)
+  - `GP10`–`GP13` (Pins 14–17, left edge): I2S (`BCLK`, `LRCLK`, `DOUT` → MAX98357A, `DIN` ← INMP441)
+  - `GP14` (Pin 19, left edge): `CALL` button → `GND`
+  - `GP15` / `GP16` (Pins 20–21): optional `VOL+` / `VOL-` buttons → `GND`
+  - `GP17` (Pin 22, right edge): 1 (or 2 daisy-chained) **WS2812B** LED(s)
 
-Configure Wi-Fi name, password, volume, gain, or LED count at CMake time:
+Configure Wi-Fi name, password, volume, gain, LED count, or parent-lock at CMake time:
 
 ```bash
 cmake -G Ninja -S pjsip-apps/src/pico -B build-pico-wifi \
   -DPICO_BOARD=pico_w -DPICO_NET=wifi \
   -DTOY_WIFI_SSID="ToyPhoneNet" -DTOY_WIFI_PASSWORD="toyphone123" \
-  -DTOY_DEFAULT_SPK_VOL=60 -DTOY_MIC_GAIN_DB=18 -DTOY_WS2812_COUNT=2
+  -DTOY_DEFAULT_SPK_VOL=50 -DTOY_MIC_GAIN_DB=18 -DTOY_WS2812_COUNT=1 \
+  -DTOY_VOLUME_PARENT_LOCK=OFF
 cmake --build build-pico-wifi --target toy_phone
 ```
 
