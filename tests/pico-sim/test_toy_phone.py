@@ -43,7 +43,8 @@ from test_pico_voip import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_MJS = REPO_ROOT / "tests" / "pico-sim" / "run.mjs"
 
-I2S_BCLK, I2S_DOUT, I2S_DIN = 10, 12, 13
+AMP_BCLK, AMP_DOUT = 20, 19
+MIC_BCLK, MIC_DIN = 7, 9
 MIC_DBFS, MIC_GAIN_DB = -26, 18
 MIC_PEAK = 32768 * 10 ** ((MIC_DBFS + MIC_GAIN_DB) / 20)
 
@@ -198,8 +199,8 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
         f"--udp-fwd={pico_sip_fwd}:5060",
         f"--udp-fwd={pico_rtp_fwd}:44000",
         f"--udp-fwd={pico_disc_fwd}:5061",
-        f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS},right",
-        f"--i2s-dac={I2S_BCLK},{I2S_DOUT},{capture}",
+        f"--i2s-mic={MIC_BCLK},{MIC_DIN},1000,{MIC_DBFS},right",
+        f"--i2s-dac={AMP_BCLK},{AMP_DOUT},{capture}",
         f"--args=-p 5060 --disc-port 5061 --beacon-dst 10.0.2.2:{host_disc_port} "
         f"--spk-vol 50 --mic-gain {MIC_GAIN_DB} --calls 2 --timeout 60",
         "--timeout", os.environ.get("PICO_SIM_TIMEOUT", "240"),
@@ -479,8 +480,122 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
     return mem_stats
 
 
+def run_hw_self_test(sim_build: Path, verbose: bool = False) -> None:
+    print("\n=== [Test 2] toy_phone Dedicated-Pin Self-Tests (LED GP18 + Tone GP20/21/19 + Left-Slot Mic GP7/8/9 -> Loopback) ===")
+    capture = sim_build / "toy_hwtest_capture.raw"
+    capture.unlink(missing_ok=True)
+
+    cmd = [
+        "node", str(RUN_MJS),
+        "--image", str(sim_build / "toy_phone.bin"),
+        "--net",
+        "--stdin",
+        f"--i2s-mic={MIC_BCLK},{MIC_DIN},1000,{MIC_DBFS}",
+        f"--i2s-dac={AMP_BCLK},{AMP_DOUT},{capture}",
+        f"--args=--spk-vol 50 --mic-gain {MIC_GAIN_DB} --timeout 30",
+        "--timeout", os.environ.get("PICO_SIM_TIMEOUT", "240"),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    out_lines = []
+    ready_ev = threading.Event()
+    led_done_ev = threading.Event()
+    tone_done_ev = threading.Event()
+    loop_done_ev = threading.Event()
+
+    def reader():
+        for line in proc.stdout:
+            out_lines.append(line)
+            if verbose:
+                sys.stdout.write(f"  [pico] {line}")
+                sys.stdout.flush()
+            if "ready at 10.0.2.15:5060" in line:
+                ready_ev.set()
+            if "[test] LED test done" in line:
+                led_done_ev.set()
+            if "[test] Tone test done" in line:
+                tone_done_ev.set()
+            if "[test] Mic test done" in line:
+                loop_done_ev.set()
+
+    rt = threading.Thread(target=reader, daemon=True)
+    rt.start()
+    try:
+        assert ready_ev.wait(timeout=30.0), "toy_phone did not boot for HW self-test"
+
+        proc.stdin.write("led\n")
+        proc.stdin.flush()
+        assert led_done_ev.wait(timeout=60.0), "LED self-test did not finish"
+
+        proc.stdin.write("tone\n")
+        proc.stdin.flush()
+        assert tone_done_ev.wait(timeout=60.0), "Tone self-test did not finish"
+
+        proc.stdin.write("loop\n")
+        proc.stdin.flush()
+        assert loop_done_ev.wait(timeout=120.0), "Mic->Amp loopback self-test did not finish"
+
+        proc.stdin.write("quit\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        rt.join(timeout=5)
+        stderr_text = proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    stdout_text = "".join(out_lines)
+    if proc.returncode != 0:
+        print(stdout_text)
+        print(stderr_text)
+        raise AssertionError(f"HW self-test exited with rc={proc.returncode}")
+
+    assert "WS2812B test: ready=1" in stdout_text and "pin=GP18" in stdout_text, (
+        f"WS2812B LED test did not report ready=1 pin=GP18:\n{stdout_text}"
+    )
+    assert "auto-selected Left slot" in stdout_text, (
+        f"Left-slot mic auto-detection did not trigger:\n{stdout_text}"
+    )
+    peaks = [int(m) for m in re.findall(r"\bpeak=(\d+)", stdout_text)]
+    assert peaks and max(peaks) >= 8000, f"Low mic VU peaks during loopback: {peaks}"
+
+    data = capture.read_bytes() if capture.exists() else b""
+    pcm = struct.unpack(f"<{len(data) // 2}h", data)
+    mismatches = sum(1 for l, r in zip(pcm[0::2], pcm[1::2]) if l != r)
+    left = pcm[0::2]
+    tone_440_frames = 0
+    loop_1k_frames = 0
+    for off in range(0, len(left) - 159, 160):
+        frame = left[off:off + 160]
+        p_440 = goertzel_power(frame, 440.0) + goertzel_power(frame, 480.0)
+        p_1k = goertzel_power(frame, 1000.0)
+        p_noise = goertzel_power(frame, 2300.0) + 1.0
+        if p_440 > 1e6 and p_440 > (p_1k + p_noise) * 10.0:
+            tone_440_frames += 1
+        elif p_1k > 1e6 and p_1k > (p_440 + p_noise) * 15.0:
+            loop_1k_frames += 1
+
+    mem_stats = parse_kv_line(stdout_text, "PICO-STATS:")
+    print(f"  HW test DAC capture: {len(left)} samples, {tone_440_frames} tone frames (440+480 Hz), "
+          f"{loop_1k_frames} loopback frames (1 kHz), {mismatches} L/R mismatches, mic peak={max(peaks)}")
+    print(f"  HW test mem stats  : {mem_stats}")
+
+    assert mismatches == 0, f"I2S DAC L/R mismatch in {mismatches} frames"
+    assert tone_440_frames >= 50, f"Insufficient 440+480 Hz test tone frames ({tone_440_frames})"
+    assert loop_1k_frames >= 100, f"Insufficient 1 kHz mic->amp loopback frames ({loop_1k_frames})"
+    assert mem_stats.get("libc_used", 999999) <= 256, f"Heap leak after repeated PIO open/close: {mem_stats}"
+    print("  PASS: Dedicated-pin LED, tone player, Left-slot mic, and mic->amp loopback all verified!")
+
+
 def run_parent_lock_test(sim_build: Path, verbose: bool = False) -> None:
-    print("\n=== [Test 2] toy_phone Parent-Lock + Boot Volume Setup Mode ===")
+    print("\n=== [Test 3] toy_phone Parent-Lock + Boot Volume Setup Mode ===")
     cmd = [
         "node", str(RUN_MJS),
         "--image", str(sim_build / "toy_phone.bin"),
@@ -550,7 +665,7 @@ def run_parent_lock_test(sim_build: Path, verbose: bool = False) -> None:
 
 
 def check_toy_footprint(wifi_build: Path, sim_mem_stats: dict) -> None:
-    print("\n=== [Test 3] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/toy_phone.elf) ===")
+    print("\n=== [Test 4] RP2040 Flash (2 MB) & SRAM (264 KB) Footprint Gate (wifi/toy_phone.elf) ===")
     elf = wifi_build / "toy_phone.elf"
     secs = elf_sections(elf)
 
@@ -595,6 +710,7 @@ def main():
     args = ap.parse_args()
 
     mem_stats = run_toy_phone_test(args.sim_build, verbose=args.verbose)
+    run_hw_self_test(args.sim_build, verbose=args.verbose)
     run_parent_lock_test(args.sim_build, verbose=args.verbose)
     check_toy_footprint(args.wifi_build, mem_stats)
     print("\nALL TOY PHONE AUTONOMOUS CHECKS PASSED!")

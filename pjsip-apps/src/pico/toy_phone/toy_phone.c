@@ -25,8 +25,8 @@
  *  - Ring-All ("house extension") SIP calling: pressing CALL rings all idle
  *    peers; the first phone to press CALL answers 1-on-1 (G.711 PCMU/PCMA
  *    over INMP441 + MAX98357A I2S) and all other ringing legs are CANCELed.
- *  - Physical controls: 1 CALL button (GP14) + optional VOL+/VOL- (GP15/GP16)
- *    + 1 or 2 WS2812B NeoPixel status LEDs (GP17) + synthesized ringtone,
+ *  - Physical controls: 1 CALL button (GP13) + optional VOL+/VOL- (GP15/GP16)
+ *    + 1 or 2 WS2812B NeoPixel status LEDs (GP18) + synthesized ringtone,
  *    ringback, busy, and volume-chirp tones through the speaker.
  */
 #include <pjlib.h>
@@ -1127,12 +1127,13 @@ static void set_mic_gain(int db)
 static void parse_args(int argc, char *argv[])
 {
     pico_i2s_config_default(&g.i2s_cfg);
-    g.i2s_cfg.pin_bclk = TOY_PIN_I2S_BCLK;
-    g.i2s_cfg.pin_dout = TOY_PIN_I2S_DOUT;
-    g.i2s_cfg.pin_din  = TOY_PIN_I2S_DIN;
-    g.i2s_cfg.rx_right = TOY_MIC_RIGHT ? PJ_TRUE : PJ_FALSE;
-    g.i2s_cfg.rx_auto  = TOY_MIC_AUTO_SLOT ? PJ_TRUE : PJ_FALSE;
-    g.i2s_cfg.pwm_pin  = TOY_PIN_SPK_PWM;
+    g.i2s_cfg.pin_bclk     = TOY_PIN_I2S_BCLK;
+    g.i2s_cfg.pin_dout     = TOY_PIN_I2S_DOUT;
+    g.i2s_cfg.pin_din      = TOY_PIN_I2S_DIN;
+    g.i2s_cfg.pin_mic_bclk = TOY_PIN_I2S_MIC_BCLK;
+    g.i2s_cfg.rx_right     = TOY_MIC_RIGHT ? PJ_TRUE : PJ_FALSE;
+    g.i2s_cfg.rx_auto      = TOY_MIC_AUTO_SLOT ? PJ_TRUE : PJ_FALSE;
+    g.i2s_cfg.pwm_pin      = TOY_PIN_SPK_PWM;
     set_mic_gain(TOY_MIC_GAIN_DB);
 
     pj_ansi_strxcpy(g.wifi_ssid, TOY_WIFI_SSID, sizeof(g.wifi_ssid));
@@ -1358,9 +1359,16 @@ static void run_mic_or_loop_test(pj_bool_t do_loop)
         return;
     }
 
-    printf("[test] %s (GP10=SCK GP11=WS GP12=DOUT GP13=DIN, gain_shift=%u, vol=%u%%) - speak/tap mic!\n",
-           do_loop ? "5s LIVE MIC->SPEAKER LOOPBACK" : "4s INMP441 MIC VU METER",
-           g.i2s_cfg.rx_shift, vol);
+    {
+        unsigned mic_sck = (g.i2s_cfg.pin_mic_bclk >= 0)
+                           ? (unsigned)g.i2s_cfg.pin_mic_bclk
+                           : g.i2s_cfg.pin_bclk;
+        printf("[test] %s (mic GP%u=SCK GP%u=WS GP%u=SD | amp GP%u=BCLK GP%u=LRC GP%u=DIN, gain_shift=%u, vol=%u%%) - speak/tap mic!\n",
+               do_loop ? "5s LIVE MIC->SPEAKER LOOPBACK" : "4s INMP441 MIC VU METER",
+               mic_sck, mic_sck + 1u, g.i2s_cfg.pin_din,
+               g.i2s_cfg.pin_bclk, g.i2s_cfg.pin_bclk + 1u, g.i2s_cfg.pin_dout,
+               g.i2s_cfg.rx_shift, vol);
+    }
     fflush(stdout);
 
     end_ms = now_ms() + (do_loop ? 5000u : 4000u);
@@ -1393,7 +1401,11 @@ static void run_mic_or_loop_test(pj_bool_t do_loop)
     pjmedia_aud_stream_destroy(strm);
 
     if (any_l == 0 && any_r == 0) {
-        printf("[test] HINT: Both rawL and rawR stayed 0x00000000 -> check INMP441 VDD(3V3), GND, SCK(GP10), WS(GP11), SD(GP13)\n");
+        unsigned mic_sck = (g.i2s_cfg.pin_mic_bclk >= 0)
+                           ? (unsigned)g.i2s_cfg.pin_mic_bclk
+                           : g.i2s_cfg.pin_bclk;
+        printf("[test] HINT: Both rawL and rawR stayed 0x00000000 -> check INMP441 VDD(3V3), GND, SCK(GP%u), WS(GP%u), SD(GP%u)\n",
+               mic_sck, mic_sck + 1u, g.i2s_cfg.pin_din);
     } else if (any_l == 0 && any_r != 0 && !g.i2s_cfg.rx_right && !g.i2s_cfg.rx_auto) {
         printf("[test] HINT: Audio is on rawR (Right slot) -> tie INMP441 L/R pin to GND (or build with TOY_MIC_RIGHT=1)\n");
     } else if (g.i2s_cfg.rx_auto && ((any_l == 0) != (any_r == 0))) {
@@ -1412,7 +1424,8 @@ static void run_tone_test(void)
         fflush(stdout);
         return;
     }
-    printf("[test] Playing 2s continuous 440+480 Hz tone on MAX98357A (GP10=BCLK GP11=LRC GP12=DIN, vol=%u%%)...\n",
+    printf("[test] Playing 2s continuous 440+480 Hz tone on MAX98357A (GP%u=BCLK GP%u=LRC GP%u=DIN, vol=%u%%)...\n",
+           g.i2s_cfg.pin_bclk, g.i2s_cfg.pin_bclk + 1u, g.i2s_cfg.pin_dout,
            g.spk_vol);
     fflush(stdout);
     start_tone_player(TOY_TONE_TEST);
@@ -1429,7 +1442,7 @@ static void run_btn_test(void)
 {
     uint32_t end_ms = now_ms() + 3000u;
     int last = -1;
-    printf("[test] Monitoring CALL button on GP%d (Pin 19) for 3s - press and release now...\n",
+    printf("[test] Monitoring CALL button on GP%d for 3s - press and release now...\n",
            TOY_PIN_BTN_CALL);
     fflush(stdout);
     while ((int32_t)(end_ms - now_ms()) > 0) {

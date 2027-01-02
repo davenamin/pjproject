@@ -99,14 +99,24 @@
 
 /* --- Audio (INMP441 I2S Mic + MAX98357A I2S Amp) ------------------------- */
 
+/* Dedicated MAX98357A amp block on right middle (Pins 25-28):
+ *   Pin 28 = GND, Pin 27 = GP21 (LRC), Pin 26 = GP20 (BCLK), Pin 25 = GP19 (DIN)
+ */
 #ifndef TOY_PIN_I2S_BCLK
-#   define TOY_PIN_I2S_BCLK             10  /* LRCLK = BCLK + 1 (GP11) */
+#   define TOY_PIN_I2S_BCLK             20  /* MAX98357A BCLK; LRC = GP21 */
 #endif
 #ifndef TOY_PIN_I2S_DOUT
-#   define TOY_PIN_I2S_DOUT             12  /* MAX98357A DIN */
+#   define TOY_PIN_I2S_DOUT             19  /* MAX98357A DIN */
+#endif
+/* Dedicated INMP441 mic block on left middle (Pins 10-13):
+ *   Pin 10 = GP7 (SCK), Pin 11 = GP8 (WS), Pin 12 = GP9 (SD), Pin 13 = GND
+ * Set TOY_PIN_I2S_MIC_BCLK to -1 to share TOY_PIN_I2S_BCLK / +1 on 1 PIO SM.
+ */
+#ifndef TOY_PIN_I2S_MIC_BCLK
+#   define TOY_PIN_I2S_MIC_BCLK         7   /* INMP441 SCK; WS = GP8 */
 #endif
 #ifndef TOY_PIN_I2S_DIN
-#   define TOY_PIN_I2S_DIN              13  /* INMP441 SD */
+#   define TOY_PIN_I2S_DIN              9   /* INMP441 SD */
 #endif
 /* Set >= 0 to use PWM speaker output instead of MAX98357A I2S DOUT */
 #ifndef TOY_PIN_SPK_PWM
@@ -155,10 +165,11 @@
 /* --- Physical Controls & WS2812B LEDs ------------------------------------ */
 
 /* Active-low pushbuttons wired GPIO -> button -> GND (internal pull-up).
- * Only CALL is required; set VOL_UP / VOL_DOWN to -1 if not populated.
+ * Only CALL is required (Pin 17 = GP13 next to Pin 18 = GND); VOL_UP/DOWN
+ * are optional and may be left unwired (or set to -1).
  */
 #ifndef TOY_PIN_BTN_CALL
-#   define TOY_PIN_BTN_CALL             14
+#   define TOY_PIN_BTN_CALL             13
 #endif
 #ifndef TOY_PIN_BTN_VOL_UP
 #   define TOY_PIN_BTN_VOL_UP           15
@@ -176,11 +187,11 @@
 #   define TOY_BTN_LONG_REPEAT_MS       700
 #endif
 
-/* WS2812B NeoPixel data pin (-1 to disable), LED count (1 or 2), and
- * max brightness (0..255; ~48 keeps 1-2 LEDs <20 mA safe on 3V3(OUT)).
+/* WS2812B NeoPixel data pin (Pin 24 = GP18 next to Pin 23 = GND; -1 disables),
+ * LED count (1 or 2), and max brightness (0..255).
  */
 #ifndef TOY_PIN_WS2812
-#   define TOY_PIN_WS2812               17
+#   define TOY_PIN_WS2812               18
 #endif
 #ifndef TOY_WS2812_COUNT
 #   define TOY_WS2812_COUNT             1

@@ -44,9 +44,11 @@
 
 typedef struct pico_i2s_config
 {
-    unsigned  pin_bclk;     /* LRCLK = pin_bclk + 1 */
+    unsigned  pin_bclk;     /* Speaker/shared BCLK; LRCLK = pin_bclk + 1 */
     unsigned  pin_dout;
     unsigned  pin_din;
+    int       pin_mic_bclk; /* Dedicated mic SCK (WS = pin_mic_bclk + 1) on a
+                             * lockstep 2nd PIO SM, or -1 to share pin_bclk */
     unsigned  rx_shift;     /* Mic slot >> rx_shift, saturated: each step
                              * below 16 adds 6 dB of gain */
     pj_bool_t rx_right;     /* Mic sends in the right slot (L/R pin high) */

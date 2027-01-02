@@ -59,6 +59,7 @@ typedef struct pico_i2s_hw_state
 
     PIO             pio;
     uint            sm;
+    int             rx_sm;  /* >= 0 when mic uses dedicated SCK/WS SM */
     uint            offset;
 
     int             tx_ch[2];
@@ -86,7 +87,8 @@ typedef struct pico_i2s_hw_state
 
 static pico_i2s_hw_state g_i2s = {
     .cfg = { PICO_I2S_PIN_BCLK, PICO_I2S_PIN_DOUT, PICO_I2S_PIN_DIN,
-             PICO_I2S_RX_SHIFT, PJ_FALSE, PJ_FALSE, -1 },
+             -1, PICO_I2S_RX_SHIFT, PJ_FALSE, PJ_FALSE, -1 },
+    .rx_sm = -1,
     .tx_ch = { -1, -1 },
     .rx_ch = { -1, -1 },
     .dma_timer = -1,
@@ -184,6 +186,44 @@ static void __not_in_flash_func(pico_i2s_dma_irq)(void)
     portYIELD_FROM_ISR(woken);
 }
 
+static pj_bool_t claim_pio_i2s(pico_i2s_hw_state *st, pj_bool_t dual_sm)
+{
+    /* Prefer pio1 first so pio0 stays free for CYW43 Wi-Fi / WS2812B */
+    PIO pios[2] = { pio1, pio0 };
+    for (unsigned i = 0; i < 2; ++i) {
+        PIO p = pios[i];
+        int sm1, sm2 = -1;
+        if (!pio_can_add_program(p, &pico_i2s_program))
+            continue;
+        sm1 = pio_claim_unused_sm(p, false);
+        if (sm1 < 0)
+            continue;
+        if (dual_sm) {
+            sm2 = pio_claim_unused_sm(p, false);
+            if (sm2 < 0) {
+                pio_sm_unclaim(p, (uint)sm1);
+                continue;
+            }
+        }
+        st->pio = p;
+        st->sm = (uint)sm1;
+        st->rx_sm = sm2;
+        st->offset = pio_add_program(p, &pico_i2s_program);
+        return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+static void release_pio_i2s(pico_i2s_hw_state *st)
+{
+    pio_remove_program(st->pio, &pico_i2s_program, st->offset);
+    pio_sm_unclaim(st->pio, st->sm);
+    if (st->rx_sm >= 0) {
+        pio_sm_unclaim(st->pio, (uint)st->rx_sm);
+        st->rx_sm = -1;
+    }
+}
+
 static pj_status_t i2s_hw_open(void *user_data,
                                unsigned clock_rate,
                                unsigned channel_count,
@@ -197,11 +237,25 @@ static pj_status_t i2s_hw_open(void *user_data,
     uint16_t div_int;
     uint8_t div_frac;
     pj_bool_t use_pwm = (st->cfg.pwm_pin >= 0);
+    pj_bool_t dual_sm = (!use_pwm && st->cfg.pin_mic_bclk >= 0 &&
+                         (unsigned)st->cfg.pin_mic_bclk != st->cfg.pin_bclk);
+    uint primary_bclk = (use_pwm && st->cfg.pin_mic_bclk >= 0)
+                        ? (uint)st->cfg.pin_mic_bclk
+                        : st->cfg.pin_bclk;
+    uint rx_sm_num;
 
     if (channel_count != 1 || samples_per_frame == 0 ||
         samples_per_frame > PICO_I2S_MAX_FRAME_SAMPLES ||
         (clock_rate != 8000 && clock_rate != 16000) ||
         st->cfg.rx_shift > 31 ||
+        primary_bclk + 1u >= NUM_BANK0_GPIOS ||
+        (!use_pwm && st->cfg.pin_dout >= NUM_BANK0_GPIOS) ||
+        st->cfg.pin_din >= NUM_BANK0_GPIOS ||
+        (st->cfg.pin_mic_bclk >= 0 &&
+         (unsigned)st->cfg.pin_mic_bclk + 1u >= NUM_BANK0_GPIOS) ||
+        (dual_sm &&
+         ((unsigned)st->cfg.pin_mic_bclk == st->cfg.pin_bclk + 1u ||
+          st->cfg.pin_bclk == (unsigned)st->cfg.pin_mic_bclk + 1u)) ||
         (use_pwm && st->cfg.pwm_pin >= (int)NUM_BANK0_GPIOS))
     {
         return PJ_EINVAL;
@@ -209,11 +263,8 @@ static pj_status_t i2s_hw_open(void *user_data,
     if (st->opened)
         return PJ_EBUSY;
 
-    if (!pio_claim_free_sm_and_add_program(&pico_i2s_program, &st->pio,
-                                           &st->sm, &st->offset))
-    {
+    if (!claim_pio_i2s(st, dual_sm))
         return PJ_ENOMEM;
-    }
 
     st->tx_ch[0] = dma_claim_unused_channel(false);
     st->tx_ch[1] = dma_claim_unused_channel(false);
@@ -241,30 +292,6 @@ static pj_status_t i2s_hw_open(void *user_data,
         memset(st->tx_buf, 0, sizeof(st->tx_buf));
     }
 
-    /* Configure GPIO pins for PIO */
-    pio_gpio_init(st->pio, st->cfg.pin_bclk);
-    pio_gpio_init(st->pio, st->cfg.pin_bclk + 1);
-    if (!use_pwm)
-        pio_gpio_init(st->pio, st->cfg.pin_dout);
-    pio_gpio_init(st->pio, st->cfg.pin_din);
-    gpio_pull_down(st->cfg.pin_din);
-
-    pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_bclk, 2, true);
-    if (!use_pwm)
-        pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_dout, 1,
-                                       true);
-    pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_din, 1, false);
-
-    sm_cfg = pico_i2s_program_get_default_config(st->offset);
-    sm_config_set_sideset_pins(&sm_cfg, st->cfg.pin_bclk);
-    /* With PWM output, OUT drives no pin and, without autopull, never
-     * stalls the state machine waiting for data.
-     */
-    sm_config_set_out_pins(&sm_cfg, st->cfg.pin_dout, use_pwm ? 0 : 1);
-    sm_config_set_in_pins(&sm_cfg, st->cfg.pin_din);
-    sm_config_set_out_shift(&sm_cfg, false, !use_pwm, 32);
-    sm_config_set_in_shift(&sm_cfg, false, true, 32);
-
     /* Exact 16.8 fixed-point PIO clock divider (no float):
      * 4 PIO cycles/BCLK * 64 BCLKs/frame = 256 PIO cycles/sample.
      */
@@ -273,10 +300,65 @@ static pj_status_t i2s_hw_open(void *user_data,
     div_int = (uint16_t)(sys_hz / bit_clk_x4);
     div_frac = (uint8_t)(((uint64_t)(sys_hz % bit_clk_x4) * 256u +
                           bit_clk_x4 / 2u) / bit_clk_x4);
-    sm_config_set_clkdiv_int_frac(&sm_cfg, div_int, div_frac);
 
+    /* Configure primary SM (shared TX+RX, or TX-only when dual_sm is active) */
+    pio_gpio_init(st->pio, primary_bclk);
+    pio_gpio_init(st->pio, primary_bclk + 1u);
+    if (!use_pwm)
+        pio_gpio_init(st->pio, st->cfg.pin_dout);
+
+    pio_sm_set_consecutive_pindirs(st->pio, st->sm, primary_bclk, 2, true);
+    if (!use_pwm)
+        pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_dout, 1,
+                                       true);
+
+    sm_cfg = pico_i2s_program_get_default_config(st->offset);
+    sm_config_set_sideset_pins(&sm_cfg, primary_bclk);
+    /* With PWM output, OUT drives no pin and, without autopull, never
+     * stalls the state machine waiting for data.
+     */
+    sm_config_set_out_pins(&sm_cfg, st->cfg.pin_dout, use_pwm ? 0 : 1);
+    sm_config_set_out_shift(&sm_cfg, false, !use_pwm, 32);
+    if (!dual_sm) {
+        pio_gpio_init(st->pio, st->cfg.pin_din);
+        gpio_pull_down(st->cfg.pin_din);
+        pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_din, 1,
+                                       false);
+        sm_config_set_in_pins(&sm_cfg, st->cfg.pin_din);
+        sm_config_set_in_shift(&sm_cfg, false, true, 32);
+    } else {
+        /* TX SM ignores IN (autopush=false so its RX FIFO never fills/stalls) */
+        sm_config_set_in_shift(&sm_cfg, false, false, 32);
+    }
+    sm_config_set_clkdiv_int_frac(&sm_cfg, div_int, div_frac);
     pio_sm_init(st->pio, st->sm, st->offset + pico_i2s_offset_entry_point,
                 &sm_cfg);
+
+    /* Configure dedicated lockstep RX SM for INMP441 SCK/WS/SD when requested */
+    if (dual_sm) {
+        uint mic_bclk = (uint)st->cfg.pin_mic_bclk;
+        pio_sm_config rx_cfg = pico_i2s_program_get_default_config(st->offset);
+
+        pio_gpio_init(st->pio, mic_bclk);
+        pio_gpio_init(st->pio, mic_bclk + 1u);
+        pio_gpio_init(st->pio, st->cfg.pin_din);
+        gpio_pull_down(st->cfg.pin_din);
+
+        pio_sm_set_consecutive_pindirs(st->pio, (uint)st->rx_sm, mic_bclk, 2,
+                                       true);
+        pio_sm_set_consecutive_pindirs(st->pio, (uint)st->rx_sm,
+                                       st->cfg.pin_din, 1, false);
+
+        sm_config_set_sideset_pins(&rx_cfg, mic_bclk);
+        /* RX SM drives no OUT pin and disables autopull so OUT never stalls */
+        sm_config_set_out_pins(&rx_cfg, 0, 0);
+        sm_config_set_out_shift(&rx_cfg, false, false, 32);
+        sm_config_set_in_pins(&rx_cfg, st->cfg.pin_din);
+        sm_config_set_in_shift(&rx_cfg, false, true, 32);
+        sm_config_set_clkdiv_int_frac(&rx_cfg, div_int, div_frac);
+        pio_sm_init(st->pio, (uint)st->rx_sm,
+                    st->offset + pico_i2s_offset_entry_point, &rx_cfg);
+    }
 
     if (use_pwm) {
         pwm_config pc = pwm_get_default_config();
@@ -288,6 +370,8 @@ static pj_status_t i2s_hw_open(void *user_data,
         gpio_set_function((uint)st->cfg.pwm_pin, GPIO_FUNC_PWM);
         set_dma_timer_rate((uint)st->dma_timer, sys_hz, clock_rate);
     }
+
+    rx_sm_num = (st->rx_sm >= 0) ? (uint)st->rx_sm : st->sm;
 
     /* Configure cross-chained ping-pong TX and RX DMA channels */
     for (int i = 0; i < 2; ++i) {
@@ -319,11 +403,11 @@ static pj_status_t i2s_hw_open(void *user_data,
         channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
         channel_config_set_read_increment(&c, false);
         channel_config_set_write_increment(&c, true);
-        channel_config_set_dreq(&c, pio_get_dreq(st->pio, st->sm, false));
+        channel_config_set_dreq(&c, pio_get_dreq(st->pio, rx_sm_num, false));
         channel_config_set_chain_to(&c, st->rx_ch[i ^ 1]);
         dma_channel_configure(st->rx_ch[i], &c,
                               st->rx_buf[i],
-                              &st->pio->rxf[st->sm],
+                              &st->pio->rxf[rx_sm_num],
                               samples_per_frame * 2u,
                               false);
     }
@@ -344,8 +428,7 @@ on_error:
         dma_timer_unclaim((uint)st->dma_timer);
         st->dma_timer = -1;
     }
-    pio_remove_program_and_unclaim_sm(&pico_i2s_program, st->pio, st->sm,
-                                      st->offset);
+    release_pio_i2s(st);
     return PJ_ENOMEM;
 }
 
@@ -403,12 +486,23 @@ static pj_status_t i2s_hw_start(void *user_data)
     pio_sm_clear_fifos(st->pio, st->sm);
     pio_sm_exec(st->pio, st->sm,
                 pio_encode_jmp(st->offset + pico_i2s_offset_entry_point));
+    if (st->rx_sm >= 0) {
+        pio_sm_restart(st->pio, (uint)st->rx_sm);
+        pio_sm_clear_fifos(st->pio, (uint)st->rx_sm);
+        pio_sm_exec(st->pio, (uint)st->rx_sm,
+                    pio_encode_jmp(st->offset + pico_i2s_offset_entry_point));
+    }
     if (use_pwm) {
         pwm_set_gpio_level((uint)st->cfg.pwm_pin, PWM_LEVEL_MID);
         pwm_set_enabled(st->pwm_slice, true);
     }
     dma_start_channel_mask((1u << st->tx_ch[0]) | (1u << st->rx_ch[0]));
-    pio_sm_set_enabled(st->pio, st->sm, true);
+    if (st->rx_sm >= 0) {
+        pio_enable_sm_mask_in_sync(st->pio,
+                                   (1u << st->sm) | (1u << (uint)st->rx_sm));
+    } else {
+        pio_sm_set_enabled(st->pio, st->sm, true);
+    }
 
     st->started = PJ_TRUE;
     return PJ_SUCCESS;
@@ -525,7 +619,13 @@ static void i2s_hw_stop(void *user_data)
     if (!st->started)
         return;
 
-    pio_sm_set_enabled(st->pio, st->sm, false);
+    if (st->rx_sm >= 0) {
+        pio_set_sm_mask_enabled(st->pio,
+                                (1u << st->sm) | (1u << (uint)st->rx_sm),
+                                false);
+    } else {
+        pio_sm_set_enabled(st->pio, st->sm, false);
+    }
     for (int i = 0; i < 2; ++i) {
         dma_channel_set_irq1_enabled(st->tx_ch[i], false);
         dma_channel_set_irq1_enabled(st->rx_ch[i], false);
@@ -566,8 +666,7 @@ static void i2s_hw_close(void *user_data)
         gpio_set_dir((uint)st->cfg.pwm_pin, GPIO_OUT);
         pwm_set_enabled(st->pwm_slice, false);
     }
-    pio_remove_program_and_unclaim_sm(&pico_i2s_program, st->pio, st->sm,
-                                      st->offset);
+    release_pio_i2s(st);
     st->opened = PJ_FALSE;
 }
 
@@ -585,6 +684,7 @@ void pico_i2s_config_default(pico_i2s_config *cfg)
     cfg->pin_bclk = PICO_I2S_PIN_BCLK;
     cfg->pin_dout = PICO_I2S_PIN_DOUT;
     cfg->pin_din = PICO_I2S_PIN_DIN;
+    cfg->pin_mic_bclk = -1;
     cfg->rx_shift = PICO_I2S_RX_SHIFT;
     cfg->rx_right = PJ_FALSE;
     cfg->rx_auto = PJ_FALSE;
