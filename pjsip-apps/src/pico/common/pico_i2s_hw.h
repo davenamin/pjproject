@@ -65,4 +65,7 @@ void pico_i2s_hw_register(const pico_i2s_config *cfg);
 /* Unregister hardware backend (reverts pico_dev.c to software clock / mock I/O). */
 void pico_i2s_hw_unregister(void);
 
+/* Read most recent raw 32-bit Left and Right I2S RX slot words for diagnostics. */
+void pico_i2s_hw_get_last_raw(pj_uint32_t *left_word, pj_uint32_t *right_word);
+
 #endif /* PICO_I2S_HW_H */

@@ -1259,6 +1259,189 @@ static void run_boot_volume_setup(void)
     pjmedia_aud_subsys_shutdown();
 }
 
+static void print_help(void)
+{
+    printf("Commands: led | tone | mic | loop | btn | vol | call | status | help\n"
+           "  led    - cycle WS2812B through bright RED/GREEN/BLUE/WHITE\n"
+           "  tone   - play 2s continuous 440+480 Hz test tone on MAX98357A\n"
+           "  mic    - 4s live INMP441 VU meter + raw 32-bit L/R I2S hex words\n"
+           "  loop   - 5s local INMP441 mic -> MAX98357A speaker loopback\n"
+           "  btn    - 3s live GP%d CALL button monitor\n"
+           "  vol    - cycle volume (25/50/75/100%%) | call - Ring-All / Answer / Hangup\n",
+           TOY_PIN_BTN_CALL);
+    fflush(stdout);
+}
+
+typedef struct hw_test_ctx {
+    pj_int16_t           loop_pcm[AUDIO_SPF];
+    volatile pj_bool_t   has_loop;
+    volatile pj_bool_t   do_loop;
+    volatile pj_int32_t  peak_abs;
+    volatile pj_uint32_t frames;
+} hw_test_ctx_t;
+
+static pj_status_t hw_test_rec_cb(void *user_data, pjmedia_frame *frame)
+{
+    hw_test_ctx_t *ctx = (hw_test_ctx_t *)user_data;
+    const pj_int16_t *pcm = (const pj_int16_t *)frame->buf;
+    unsigned n = (unsigned)(frame->size / sizeof(pj_int16_t));
+    pj_int32_t peak = ctx->peak_abs;
+
+    if (ctx->do_loop && n <= AUDIO_SPF) {
+        pj_memcpy(ctx->loop_pcm, pcm, n * sizeof(pj_int16_t));
+        ctx->has_loop = PJ_TRUE;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        pj_int32_t v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (v > peak)
+            peak = v;
+    }
+    ctx->peak_abs = peak;
+    ++ctx->frames;
+    return PJ_SUCCESS;
+}
+
+static pj_status_t hw_test_play_cb(void *user_data, pjmedia_frame *frame)
+{
+    hw_test_ctx_t *ctx = (hw_test_ctx_t *)user_data;
+    frame->type = PJMEDIA_FRAME_TYPE_AUDIO;
+    if (ctx->do_loop && ctx->has_loop &&
+        frame->size <= AUDIO_SPF * sizeof(pj_int16_t))
+    {
+        pj_memcpy(frame->buf, ctx->loop_pcm, frame->size);
+    } else {
+        pj_bzero(frame->buf, frame->size);
+    }
+    return PJ_SUCCESS;
+}
+
+static void run_mic_or_loop_test(pj_bool_t do_loop)
+{
+    pjmedia_aud_param param;
+    pjmedia_aud_stream *strm = NULL;
+    hw_test_ctx_t ctx;
+    unsigned vol = g.spk_vol;
+    uint32_t end_ms, next_print_ms;
+    pj_uint32_t any_l = 0, any_r = 0;
+
+    if (phone_is_busy()) {
+        printf("[test] Hang up active call before running hardware test\n");
+        fflush(stdout);
+        return;
+    }
+    stop_tone_player();
+    pj_bzero(&ctx, sizeof(ctx));
+    ctx.do_loop = do_loop;
+
+    if (pjmedia_aud_dev_default_param(0, &param) != PJ_SUCCESS)
+        return;
+    param.dir = PJMEDIA_DIR_CAPTURE_PLAYBACK;
+    param.clock_rate = AUDIO_CLOCK;
+    param.channel_count = 1;
+    param.samples_per_frame = AUDIO_SPF;
+    param.bits_per_sample = 16;
+
+    if (pjmedia_aud_stream_create(&param, hw_test_rec_cb, hw_test_play_cb,
+                                  &ctx, &strm) != PJ_SUCCESS)
+    {
+        printf("[test] Failed to open I2S audio stream\n");
+        fflush(stdout);
+        return;
+    }
+    pjmedia_aud_stream_set_cap(strm, PJMEDIA_AUD_DEV_CAP_OUTPUT_VOLUME_SETTING,
+                               &vol);
+    if (pjmedia_aud_stream_start(strm) != PJ_SUCCESS) {
+        pjmedia_aud_stream_destroy(strm);
+        printf("[test] Failed to start I2S audio stream\n");
+        fflush(stdout);
+        return;
+    }
+
+    printf("[test] %s (GP10=SCK GP11=WS GP12=DOUT GP13=DIN, gain_shift=%u, vol=%u%%) - speak/tap mic!\n",
+           do_loop ? "5s LIVE MIC->SPEAKER LOOPBACK" : "4s INMP441 MIC VU METER",
+           g.i2s_cfg.rx_shift, vol);
+    fflush(stdout);
+
+    end_ms = now_ms() + (do_loop ? 5000u : 4000u);
+    next_print_ms = now_ms() + 250u;
+    while ((int32_t)(end_ms - now_ms()) > 0) {
+        if ((int32_t)(now_ms() - next_print_ms) >= 0) {
+            pj_uint32_t raw_l = 0, raw_r = 0;
+            pj_int32_t pk = ctx.peak_abs;
+            char bar[25];
+            unsigned bars = (unsigned)(pk / 1365); /* 0..24 */
+            if (bars > 24) bars = 24;
+            for (unsigned i = 0; i < 24; ++i)
+                bar[i] = (i < bars) ? '#' : ' ';
+            bar[24] = '\0';
+
+            ctx.peak_abs = 0;
+            pico_i2s_hw_get_last_raw(&raw_l, &raw_r);
+            any_l |= raw_l;
+            any_r |= raw_r;
+            printf("  mic |%s| peak=%-5d rawL=0x%08lx rawR=0x%08lx frames=%u\n",
+                   bar, (int)pk, (unsigned long)raw_l, (unsigned long)raw_r,
+                   (unsigned)ctx.frames);
+            fflush(stdout);
+            next_print_ms += 250u;
+        }
+        pj_thread_sleep(20);
+    }
+
+    pjmedia_aud_stream_stop(strm);
+    pjmedia_aud_stream_destroy(strm);
+
+    if (any_l == 0 && any_r == 0) {
+        printf("[test] HINT: Both rawL and rawR stayed 0x00000000 -> check INMP441 VDD(3V3), GND, SCK(GP10), WS(GP11), SD(GP13)\n");
+    } else if (any_l == 0 && any_r != 0 && !g.i2s_cfg.rx_right) {
+        printf("[test] HINT: Audio is on rawR (Right slot) -> tie INMP441 L/R pin to GND (or build with TOY_MIC_RIGHT=1)\n");
+    } else {
+        printf("[test] Mic test done (frames=%u)\n", (unsigned)ctx.frames);
+    }
+    fflush(stdout);
+}
+
+static void run_tone_test(void)
+{
+    if (phone_is_busy()) {
+        printf("[test] Hang up active call first\n");
+        fflush(stdout);
+        return;
+    }
+    printf("[test] Playing 2s continuous 440+480 Hz tone on MAX98357A (GP10=BCLK GP11=LRC GP12=DIN, vol=%u%%)...\n",
+           g.spk_vol);
+    fflush(stdout);
+    start_tone_player(TOY_TONE_TEST);
+    while (toy_tone_is_active()) {
+        toy_ui_tick();
+        pj_thread_sleep(20);
+    }
+    stop_tone_player();
+    printf("[test] Tone test done (if silent, check MAX98357A VIN->VSYS Pin 39, GND, BCLK/LRC/DIN, or tie SD->VIN)\n");
+    fflush(stdout);
+}
+
+static void run_btn_test(void)
+{
+    uint32_t end_ms = now_ms() + 3000u;
+    int last = -1;
+    printf("[test] Monitoring CALL button on GP%d (Pin 19) for 3s - press and release now...\n",
+           TOY_PIN_BTN_CALL);
+    fflush(stdout);
+    while ((int32_t)(end_ms - now_ms()) > 0) {
+        int pressed = toy_ui_call_btn_raw_pressed();
+        if (pressed != last) {
+            printf("  GP%d -> %s\n", TOY_PIN_BTN_CALL,
+                   pressed ? "PRESSED (LOW)" : "RELEASED (HIGH)");
+            fflush(stdout);
+            last = pressed;
+        }
+        pj_thread_sleep(20);
+    }
+    printf("[test] Button test done\n");
+    fflush(stdout);
+}
+
 static void print_status(void)
 {
     unsigned idle = 0, total = count_peers(&idle);
@@ -1418,6 +1601,18 @@ int app_main(int argc, char *argv[])
                 handle_volume_step(-TOY_VOL_STEP);
             } else if (evt == TOY_EVT_STATUS) {
                 print_status();
+            } else if (evt == TOY_EVT_TEST_LED) {
+                toy_ui_run_led_test();
+            } else if (evt == TOY_EVT_TEST_TONE) {
+                run_tone_test();
+            } else if (evt == TOY_EVT_TEST_MIC) {
+                run_mic_or_loop_test(PJ_FALSE);
+            } else if (evt == TOY_EVT_TEST_LOOP) {
+                run_mic_or_loop_test(PJ_TRUE);
+            } else if (evt == TOY_EVT_TEST_BTN) {
+                run_btn_test();
+            } else if (evt == TOY_EVT_HELP) {
+                print_help();
             } else if (evt == TOY_EVT_QUIT) {
                 g.quit = PJ_TRUE;
             }

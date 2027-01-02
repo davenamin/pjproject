@@ -38,6 +38,12 @@ typedef enum toy_btn_event {
     TOY_EVT_VOL_UP,
     TOY_EVT_VOL_DOWN,
     TOY_EVT_STATUS,
+    TOY_EVT_TEST_LED,
+    TOY_EVT_TEST_TONE,
+    TOY_EVT_TEST_MIC,
+    TOY_EVT_TEST_LOOP,
+    TOY_EVT_TEST_BTN,
+    TOY_EVT_HELP,
     TOY_EVT_QUIT
 } toy_btn_event_t;
 
@@ -47,7 +53,8 @@ typedef enum toy_tone_kind {
     TOY_TONE_RINGBACK,      /* Outgoing ringback (repeats) */
     TOY_TONE_BUSY,          /* Busy / error 3-beep cadence (one-shot) */
     TOY_TONE_CHIRP,         /* Short 80 ms confirmation chirp (one-shot) */
-    TOY_TONE_SAVED          /* Cheerful 2-note chime confirming volume saved */
+    TOY_TONE_SAVED,         /* Cheerful 2-note chime confirming volume saved */
+    TOY_TONE_TEST           /* Continuous 2 s 440+480 Hz speaker test tone */
 } toy_tone_kind_t;
 
 /* Initialize pushbuttons (internal pull-ups) and WS2812B PIO driver.
@@ -57,6 +64,9 @@ typedef enum toy_tone_kind {
 void toy_ui_init(int pin_btn_call, int pin_btn_vol_up, int pin_btn_vol_down,
                  int pin_ws2812, unsigned ws2812_count, uint8_t brightness,
                  int allow_long_press_vol);
+
+/* Cycle WS2812B LEDs through bright Red/Green/Blue/White and print PIO info */
+void toy_ui_run_led_test(void);
 
 /* Set primary visual state, or trigger a temporary red/volume preview flash */
 void toy_ui_set_state(toy_ui_state_t state);

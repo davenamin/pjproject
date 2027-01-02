@@ -380,6 +380,37 @@ void toy_ui_tick(void)
     toy_net_set_onboard_led(onboard);
 }
 
+void toy_ui_run_led_test(void)
+{
+    static const struct { const char *name; uint8_t r, g, b; } k_colors[4] = {
+        { "RED",   255,   0,   0 },
+        { "GREEN",   0, 255,   0 },
+        { "BLUE",    0,   0, 255 },
+        { "WHITE", 255, 255, 255 },
+    };
+    uint32_t leds[MAX_WS2812_LEDS];
+
+    printf("[test] WS2812B test: ready=%d pio=%u sm=%u count=%u pin=GP%d\n",
+           g_ui.ws_ready, g_ui.ws_ready ? pio_get_index(g_ui.ws_pio) : 0u,
+           g_ui.ws_sm, g_ui.ws_count, TOY_PIN_WS2812);
+    fflush(stdout);
+
+    for (unsigned c = 0; c < 4; ++c) {
+        uint32_t w = pack_grb(k_colors[c].r, k_colors[c].g, k_colors[c].b, 128);
+        for (unsigned i = 0; i < g_ui.ws_count; ++i)
+            leds[i] = w;
+        printf("  LED -> %s (50%% brightness)\n", k_colors[c].name);
+        fflush(stdout);
+        ws2812_write(leds, g_ui.ws_count);
+        toy_net_set_onboard_led((c & 1u) == 0);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    g_ui.last_led_ms = 0;
+    toy_ui_tick();
+    printf("[test] LED test done (if RED lit but BLUE did not, power WS2812B VCC from VSYS Pin 39)\n");
+    fflush(stdout);
+}
+
 static toy_btn_event_t poll_serial_cmd(void)
 {
     int c;
@@ -387,11 +418,8 @@ static toy_btn_event_t poll_serial_cmd(void)
         if (c == '\r' || c == '\n') {
             g_ui.cmd_buf[g_ui.cmd_len] = '\0';
             g_ui.cmd_len = 0;
-            if (strcmp(g_ui.cmd_buf, "call") == 0 ||
-                strcmp(g_ui.cmd_buf, "btn") == 0)
-            {
+            if (strcmp(g_ui.cmd_buf, "call") == 0)
                 return TOY_EVT_CALL;
-            }
             if (strcmp(g_ui.cmd_buf, "vol") == 0 ||
                 strcmp(g_ui.cmd_buf, "long") == 0)
             {
@@ -403,6 +431,21 @@ static toy_btn_event_t poll_serial_cmd(void)
                 return TOY_EVT_VOL_DOWN;
             if (strcmp(g_ui.cmd_buf, "status") == 0)
                 return TOY_EVT_STATUS;
+            if (strcmp(g_ui.cmd_buf, "led") == 0)
+                return TOY_EVT_TEST_LED;
+            if (strcmp(g_ui.cmd_buf, "tone") == 0)
+                return TOY_EVT_TEST_TONE;
+            if (strcmp(g_ui.cmd_buf, "mic") == 0)
+                return TOY_EVT_TEST_MIC;
+            if (strcmp(g_ui.cmd_buf, "loop") == 0)
+                return TOY_EVT_TEST_LOOP;
+            if (strcmp(g_ui.cmd_buf, "btn") == 0)
+                return TOY_EVT_TEST_BTN;
+            if (strcmp(g_ui.cmd_buf, "help") == 0 ||
+                strcmp(g_ui.cmd_buf, "?") == 0)
+            {
+                return TOY_EVT_HELP;
+            }
             if (strcmp(g_ui.cmd_buf, "quit") == 0)
                 return TOY_EVT_QUIT;
         } else if (c >= 0x20 && c < 0x7f &&
@@ -539,6 +582,17 @@ void toy_tone_fill_pcm(int16_t *pcm, unsigned samples)
             } else if (ms >= 130u) {
                 on = 1;
                 step1 = PHASE_STEP_HZ(1175);
+            }
+            break;
+        }
+        case TOY_TONE_TEST: {
+            if (ms >= 2000u) {
+                g_tone.kind = TOY_TONE_NONE;
+                kind = TOY_TONE_NONE;
+            } else {
+                on = 1;
+                step1 = PHASE_STEP_HZ(440);
+                step2 = PHASE_STEP_HZ(480);
             }
             break;
         }

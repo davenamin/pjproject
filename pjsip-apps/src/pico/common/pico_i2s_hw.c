@@ -152,10 +152,12 @@ static void __not_in_flash_func(pico_i2s_dma_irq)(void)
             /* Re-arm write address for next ping-pong turn */
             dma_channel_set_write_addr(g_i2s.rx_ch[i], g_i2s.rx_buf[i], false);
             g_i2s.rx_ready_idx = (uint8_t)i;
-            if (g_i2s.frame_pending)
-                ++g_i2s.rx_overruns;
-            g_i2s.frame_pending = 1;
-            notify = PJ_TRUE;
+            if (g_i2s.dir & PJMEDIA_DIR_CAPTURE) {
+                if (g_i2s.frame_pending)
+                    ++g_i2s.rx_overruns;
+                g_i2s.frame_pending = 1;
+                notify = PJ_TRUE;
+            }
         }
     }
 
@@ -570,4 +572,13 @@ void pico_i2s_hw_register(const pico_i2s_config *cfg)
 void pico_i2s_hw_unregister(void)
 {
     pjmedia_pico_audio_set_hw_ops(NULL, NULL);
+}
+
+void pico_i2s_hw_get_last_raw(pj_uint32_t *left_word, pj_uint32_t *right_word)
+{
+    uint8_t idx = g_i2s.rx_ready_idx & 1u;
+    if (left_word)
+        *left_word = g_i2s.rx_buf[idx][0];
+    if (right_word)
+        *right_word = g_i2s.rx_buf[idx][1];
 }
