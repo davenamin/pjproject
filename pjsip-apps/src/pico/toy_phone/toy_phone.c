@@ -1131,6 +1131,7 @@ static void parse_args(int argc, char *argv[])
     g.i2s_cfg.pin_dout = TOY_PIN_I2S_DOUT;
     g.i2s_cfg.pin_din  = TOY_PIN_I2S_DIN;
     g.i2s_cfg.rx_right = TOY_MIC_RIGHT ? PJ_TRUE : PJ_FALSE;
+    g.i2s_cfg.rx_auto  = TOY_MIC_AUTO_SLOT ? PJ_TRUE : PJ_FALSE;
     g.i2s_cfg.pwm_pin  = TOY_PIN_SPK_PWM;
     set_mic_gain(TOY_MIC_GAIN_DB);
 
@@ -1393,8 +1394,11 @@ static void run_mic_or_loop_test(pj_bool_t do_loop)
 
     if (any_l == 0 && any_r == 0) {
         printf("[test] HINT: Both rawL and rawR stayed 0x00000000 -> check INMP441 VDD(3V3), GND, SCK(GP10), WS(GP11), SD(GP13)\n");
-    } else if (any_l == 0 && any_r != 0 && !g.i2s_cfg.rx_right) {
+    } else if (any_l == 0 && any_r != 0 && !g.i2s_cfg.rx_right && !g.i2s_cfg.rx_auto) {
         printf("[test] HINT: Audio is on rawR (Right slot) -> tie INMP441 L/R pin to GND (or build with TOY_MIC_RIGHT=1)\n");
+    } else if (g.i2s_cfg.rx_auto && ((any_l == 0) != (any_r == 0))) {
+        printf("[test] Mic test done (frames=%u, auto-selected %s slot)\n",
+               (unsigned)ctx.frames, any_r != 0 ? "Right" : "Left");
     } else {
         printf("[test] Mic test done (frames=%u)\n", (unsigned)ctx.frames);
     }

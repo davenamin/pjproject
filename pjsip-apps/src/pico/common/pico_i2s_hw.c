@@ -86,7 +86,7 @@ typedef struct pico_i2s_hw_state
 
 static pico_i2s_hw_state g_i2s = {
     .cfg = { PICO_I2S_PIN_BCLK, PICO_I2S_PIN_DOUT, PICO_I2S_PIN_DIN,
-             PICO_I2S_RX_SHIFT, PJ_FALSE, -1 },
+             PICO_I2S_RX_SHIFT, PJ_FALSE, PJ_FALSE, -1 },
     .tx_ch = { -1, -1 },
     .rx_ch = { -1, -1 },
     .dma_timer = -1,
@@ -247,6 +247,7 @@ static pj_status_t i2s_hw_open(void *user_data,
     if (!use_pwm)
         pio_gpio_init(st->pio, st->cfg.pin_dout);
     pio_gpio_init(st->pio, st->cfg.pin_din);
+    gpio_pull_down(st->cfg.pin_din);
 
     pio_sm_set_consecutive_pindirs(st->pio, st->sm, st->cfg.pin_bclk, 2, true);
     if (!use_pwm)
@@ -438,8 +439,35 @@ static pj_status_t i2s_hw_wait_frame(void *user_data,
 
     /* Unpack the mic's MSB-aligned 32-bit slot to 16-bit signed PCM */
     if (rx_pcm) {
-        const uint32_t *src = st->rx_buf[idx] + (st->cfg.rx_right ? 1 : 0);
+        const uint32_t *base = st->rx_buf[idx];
+        unsigned slot = st->cfg.rx_right ? 1u : 0u;
+        const uint32_t *src;
         unsigned shift = st->cfg.rx_shift;
+
+        if (st->cfg.rx_auto) {
+            uint32_t any_l = 0, any_r = 0;
+            uint32_t chg_l = 0, chg_r = 0;
+            uint32_t prev_l = base[0], prev_r = base[1];
+            for (unsigned i = 0; i < samples_per_frame; ++i) {
+                uint32_t wl = base[i * 2];
+                uint32_t wr = base[i * 2 + 1];
+                any_l |= wl;
+                any_r |= wr;
+                chg_l |= wl ^ prev_l;
+                chg_r |= wr ^ prev_r;
+                prev_l = wl;
+                prev_r = wr;
+            }
+            if (any_l == 0 && any_r != 0)
+                slot = 1u;
+            else if (any_r == 0 && any_l != 0)
+                slot = 0u;
+            else if (chg_l == 0 && chg_r != 0)
+                slot = 1u;
+            else if (chg_r == 0 && chg_l != 0)
+                slot = 0u;
+        }
+        src = base + slot;
 
         for (unsigned i = 0; i < samples_per_frame; ++i) {
             int32_t v = (int32_t)src[i * 2] >> shift;
@@ -559,6 +587,7 @@ void pico_i2s_config_default(pico_i2s_config *cfg)
     cfg->pin_din = PICO_I2S_PIN_DIN;
     cfg->rx_shift = PICO_I2S_RX_SHIFT;
     cfg->rx_right = PJ_FALSE;
+    cfg->rx_auto = PJ_FALSE;
     cfg->pwm_pin = -1;
 }
 

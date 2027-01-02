@@ -50,6 +50,7 @@ typedef struct pico_i2s_config
     unsigned  rx_shift;     /* Mic slot >> rx_shift, saturated: each step
                              * below 16 adds 6 dB of gain */
     pj_bool_t rx_right;     /* Mic sends in the right slot (L/R pin high) */
+    pj_bool_t rx_auto;      /* Auto-pick active L or R slot when other is 0 */
     int       pwm_pin;      /* Speaker on PWM at this GPIO instead of I2S
                              * DOUT, or -1 */
 } pico_i2s_config;

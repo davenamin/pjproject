@@ -103,10 +103,11 @@ args> -p 5060 -r 192.168.1.10:5060 -u pico -w secret --audio i2s
   - **Unlocked (`TOY_VOLUME_PARENT_LOCK=OFF`, default)**: Hold `CALL` ≥ 0.7 s (idle or mid-call) to cycle speaker volume `25 / 50 / 75 / 100%` with LED purple→white preview and audible chirp; saved automatically to the last 4 KB flash sector once idle.
   - **Parent-locked (`TOY_VOLUME_PARENT_LOCK=ON`)**: Runtime volume changes are disabled; hold `CALL` while switching power ON to enter Boot Volume Setup Mode, tap `CALL` to pick `25 / 50 / 75 / 100%`, and wait 3.5 s for the save chime.
 - **Controls & LEDs** (override any pin or default in `pjsip-apps/src/pico/toy_phone/toy_phone_config.h` or via CMake):
-  - `GP10`–`GP13` (Pins 14–17, left edge): I2S (`BCLK`, `LRCLK`, `DOUT` → MAX98357A, `DIN` ← INMP441)
+  - `GP10`–`GP13` (Pins 14–17, left edge): I2S (`BCLK`, `LRCLK`, `DOUT` → MAX98357A, `DIN` ← INMP441; `TOY_MIC_AUTO_SLOT=1` auto-detects Left/Right mic slot so floating, `GND`, or `3V3` `L/R` all work)
   - `GP14` (Pin 19, left edge): `CALL` button → `GND`
   - `GP15` / `GP16` (Pins 20–21): optional `VOL+` / `VOL-` buttons → `GND`
   - `GP17` (Pin 22, right edge): 1 (or 2 daisy-chained) **WS2812B** LED(s)
+  - USB serial bench self-tests: type `led`, `tone`, `mic`, `loop`, `btn`, `status`, or `help` over USB CDC (`115200 8N1`).
 
 Configure Wi-Fi name, password, volume, gain, LED count, or parent-lock at CMake time:
 

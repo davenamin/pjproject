@@ -117,7 +117,11 @@
 #ifndef TOY_MIC_GAIN_DB
 #   define TOY_MIC_GAIN_DB              18
 #endif
-/* Set to 1 if INMP441 L/R pin is tied to 3V3 instead of GND */
+/* Auto-detect Left vs Right I2S mic slot (works with L/R floating, GND, or 3V3) */
+#ifndef TOY_MIC_AUTO_SLOT
+#   define TOY_MIC_AUTO_SLOT            1
+#endif
+/* Fallback slot if both slots are non-zero (0=Left, 1=Right) */
 #ifndef TOY_MIC_RIGHT
 #   define TOY_MIC_RIGHT                0
 #endif

@@ -198,7 +198,7 @@ def run_toy_phone_test(sim_build: Path, verbose: bool = False) -> dict:
         f"--udp-fwd={pico_sip_fwd}:5060",
         f"--udp-fwd={pico_rtp_fwd}:44000",
         f"--udp-fwd={pico_disc_fwd}:5061",
-        f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS}",
+        f"--i2s-mic={I2S_BCLK},{I2S_DIN},1000,{MIC_DBFS},right",
         f"--i2s-dac={I2S_BCLK},{I2S_DOUT},{capture}",
         f"--args=-p 5060 --disc-port 5061 --beacon-dst 10.0.2.2:{host_disc_port} "
         f"--spk-vol 50 --mic-gain {MIC_GAIN_DB} --calls 2 --timeout 60",
@@ -525,9 +525,9 @@ def run_parent_lock_test(sim_build: Path, verbose: bool = False) -> None:
         # Press CALL once during boot setup: 50% -> 75%
         proc.stdin.write("call\n")
         proc.stdin.flush()
-        # Wait for 3.5 s inactivity auto-save + normal boot
-        assert saved_ev.wait(timeout=30.0), "Did not save 75% volume after boot setup"
-        assert ready_ev.wait(timeout=20.0), "Did not continue to normal SIP boot"
+        # Wait for 3.5 s inactivity auto-save + 240 ms save chime + normal boot
+        assert saved_ev.wait(timeout=90.0), "Did not save 75% volume after boot setup"
+        assert ready_ev.wait(timeout=30.0), "Did not continue to normal SIP boot"
 
         # Verify runtime volume changes are blocked under --parent-lock
         proc.stdin.write("vol\nvol-\nvol+\nstatus\nquit\n")
